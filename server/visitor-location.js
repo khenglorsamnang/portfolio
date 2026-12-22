@@ -58,13 +58,24 @@ export const geoDatabaseDiagnostics = Object.freeze(
   getGeoDatabaseDiagnostics(),
 );
 
+function parseIpAddress(rawIp) {
+  let value = rawIp.trim();
+  const bracketedIpv6 = value.match(/^\[([^\]]+)\](?::\d+)?$/);
+  if (bracketedIpv6) {
+    value = bracketedIpv6[1];
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(value)) {
+    value = value.slice(0, value.lastIndexOf(":"));
+  }
+  return ipaddr.parse(value);
+}
+
 export function normalizeClientIp(rawIp) {
   if (typeof rawIp !== "string" || !rawIp.trim()) {
     return { address: null, clientIpClass: "missing" };
   }
 
   try {
-    let address = ipaddr.parse(rawIp.trim());
+    let address = parseIpAddress(rawIp);
     if (address.kind() === "ipv6" && address.isIPv4MappedAddress()) {
       address = address.toIPv4Address();
     }
@@ -80,7 +91,7 @@ export function normalizeClientIp(rawIp) {
 export function isLoopbackIp(rawIp) {
   if (typeof rawIp !== "string" || !rawIp.trim()) return false;
   try {
-    let address = ipaddr.parse(rawIp.trim());
+    let address = parseIpAddress(rawIp);
     if (address.kind() === "ipv6" && address.isIPv4MappedAddress()) {
       address = address.toIPv4Address();
     }
@@ -88,6 +99,36 @@ export function isLoopbackIp(rawIp) {
   } catch {
     return false;
   }
+}
+
+export function parseTrustProxyHops(value, fallback = 1) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value !== "string" || !/^(0|[1-9]\d*)$/.test(value)) {
+    throw new Error("TRUST_PROXY_HOPS must be an integer from 0 to 8.");
+  }
+  const hops = Number(value);
+  if (!Number.isSafeInteger(hops) || hops > 8) {
+    throw new Error("TRUST_PROXY_HOPS must be an integer from 0 to 8.");
+  }
+  return hops;
+}
+
+export function parseClientIpHeader(value, fallback = "express") {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value !== "string") {
+    throw new Error(
+      "CLIENT_IP_HEADER must be express, x-real-ip, cf-connecting-ip, or forwarded.",
+    );
+  }
+  const header = value.trim().toLowerCase() || fallback;
+  if (
+    !["express", "x-real-ip", "cf-connecting-ip", "forwarded"].includes(header)
+  ) {
+    throw new Error(
+      "CLIENT_IP_HEADER must be express, x-real-ip, cf-connecting-ip, or forwarded.",
+    );
+  }
+  return header;
 }
 
 export function hasAnalyticsConsent(req) {
@@ -98,13 +139,69 @@ export function hasAnalyticsConsent(req) {
   return cookies.includes("kl-analytics-consent=accepted");
 }
 
-export function getClientIpFromRequest(req) {
+function getHeader(req, name) {
+  return typeof req.get === "function"
+    ? req.get(name)
+    : req.headers?.[name.toLowerCase()];
+}
+
+function parseForwardedForChain(value) {
+  if (typeof value !== "string") return [];
+  return value
+    .split(",")
+    .slice(0, 8)
+    .map((element) => {
+      const parameter = element
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => /^for=/i.test(part));
+      if (!parameter) return { address: null, clientIpClass: "invalid" };
+      let rawIp = parameter.slice(parameter.indexOf("=") + 1).trim();
+      if (rawIp.startsWith('"') && rawIp.endsWith('"')) {
+        rawIp = rawIp.slice(1, -1);
+      }
+      if (rawIp.startsWith("_") || rawIp.toLowerCase() === "unknown") {
+        return { address: null, clientIpClass: "invalid" };
+      }
+      return normalizeClientIp(rawIp);
+    });
+}
+
+export function getClientIpFromRequest(
+  req,
+  { clientIpHeader = "express", trustProxyHops = 1 } = {},
+) {
   const forwardedAddresses = Array.isArray(req.ips) ? req.ips : [];
-  const rawIp = req.ip || req.socket?.remoteAddress || "";
+  let rawIp = req.ip || req.socket?.remoteAddress || "";
+  let clientIpSource =
+    req.ip && forwardedAddresses.length > 0 ? "x-forwarded-for" : "socket";
+  if (clientIpHeader !== "express" && forwardedAddresses.length > 0) {
+    const headerValue = getHeader(req, clientIpHeader);
+    if (clientIpHeader === "forwarded") {
+      const chain = parseForwardedForChain(headerValue);
+      const index = chain.length - trustProxyHops;
+      if (index >= 0) {
+        rawIp = chain[index].address;
+        clientIpSource = clientIpHeader;
+      }
+    } else if (typeof headerValue === "string" && headerValue.trim()) {
+      rawIp = headerValue.trim();
+      clientIpSource = clientIpHeader;
+    }
+  }
+  const forwardedFor = getHeader(req, "x-forwarded-for");
+  const forwardedChainClasses =
+    typeof forwardedFor === "string"
+      ? forwardedFor
+          .split(",")
+          .slice(0, 8)
+          .map((address) => normalizeClientIp(address).clientIpClass)
+      : [];
   return {
     ...normalizeClientIp(rawIp),
-    clientIpSource:
-      forwardedAddresses.length > 0 ? "x-forwarded-for" : "socket",
+    clientIpSource,
+    forwardedChainLength: forwardedChainClasses.length,
+    forwardedChainClasses,
   };
 }
 
@@ -114,8 +211,14 @@ export function lookupApproximateLocation(
   databaseStatus = geoDatabaseDiagnostics,
 ) {
   const normalized = normalizeClientIp(ip);
-  if (normalized.clientIpClass !== "public") {
+  if (normalized.clientIpClass === "missing") {
+    return { location: null, geoLookupStatus: "missing_ip" };
+  }
+  if (normalized.clientIpClass === "invalid") {
     return { location: null, geoLookupStatus: "invalid_ip" };
+  }
+  if (normalized.clientIpClass !== "public") {
+    return { location: null, geoLookupStatus: "private_ip" };
   }
   if (
     !databaseStatus.geoDatabaseAvailable ||
@@ -131,7 +234,7 @@ export function lookupApproximateLocation(
     return { location: null, geoLookupStatus: "database_unavailable" };
   }
   if (!result?.country) {
-    return { location: null, geoLookupStatus: "not_found" };
+    return { location: null, geoLookupStatus: "country_not_found" };
   }
 
   let country = result.country;
@@ -147,11 +250,17 @@ export function lookupApproximateLocation(
   return {
     location: {
       country,
+      countryCode: result.country,
       city:
         typeof result.city === "string" && result.city.trim()
           ? result.city.trim().slice(0, 100)
           : null,
+      region:
+        typeof result.region === "string" && result.region.trim()
+          ? result.region.trim().slice(0, 100)
+          : null,
+      source: "GeoIP",
     },
-    geoLookupStatus: "success",
+    geoLookupStatus: result.city ? "success" : "city_not_found",
   };
 }

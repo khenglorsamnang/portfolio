@@ -56,67 +56,108 @@ must use the same origin as the API.
 ### Render deployment
 
 `render.yaml` defines a web service (built Vite app and contact API) plus a
-background worker (durable notification retries). Connect the repository to
-Render and provide the environment variables from `.env.example` to both
-services. `NODE_ENV` is set to `production`; `CONTACT_TO_EMAIL` is prefilled
-with the fixed inbox. Set `CONTACT_ALLOWED_ORIGIN` only if you need to allow a
-separate frontend origin.
+background notification worker. Connect the repository to Render and provide
+the environment variables from `.env.example` to both services. `NODE_ENV` is
+set to `production`; `CONTACT_TO_EMAIL` is prefilled with the fixed inbox. Set
+`CONTACT_ALLOWED_ORIGIN` only if you need to allow a separate frontend origin.
 
 No real provider credentials are included. Email and Telegram delivery are
 not verified until valid Resend, Telegram, and Upstash credentials are
 configured and a real submission is successfully delivered.
 
-## Visitor analytics and privacy
+## Visitor tracking, GeoIP, and privacy
 
-Visitor analytics is opt-in. The first-visit privacy notice asks visitors to
-allow or decline tracking, and the footer's **Privacy settings** control lets
-them change that choice later. Tracking and contact-form location lookup only
-run after explicit consent. `VISITOR_TRACKING_ENABLED=false` disables tracking
-globally. Development and localhost requests are excluded even when enabled.
+The current UI behavior automatically records the analytics preference as
+accepted when the portfolio loads; there is no privacy popup or settings
+section. Visitor tracking runs only in production and when
+`VISITOR_TRACKING_ENABLED=true`. Set it to `false` on the Render web service to
+disable tracking. The client keeps a random session ID in local storage and
+refreshes its 30-minute inactivity timeout. The server stores hashed session
+keys, page sets, and a per-session notification marker in Upstash Redis for up
+to 30 days. It does not create permanent visitor profiles, returning-visitor
+statistics, or an admin dashboard. There is no SQL database or ORM in this
+project.
 
-When enabled, the client sends a random session ID, an allowlisted section
-name, and the initial `document.referrer` to `POST /api/track-visit`. The server
-keeps only an external referrer hostname; the API request's own referrer is
-ignored. It records unique section
-views in Upstash for up to 30 days and sends one Telegram alert per session;
-navigation and refreshes do not produce more alerts. Session IDs expire after
-30 minutes of inactivity. Device category and timestamp are derived on the
-server. Admin or other page names are not accepted.
+The server validates page IDs and consent, rate-limits tracking requests,
+derives device and browser labels from the user agent, and queues at most one
+visitor alert per session. Telegram delivery runs in the background worker, so
+it does not delay the tracking response or page navigation. Explicitly
+retryable Telegram rate-limit errors are retried with exponential backoff (up
+to eight attempts);
+ambiguous delivery failures are not automatically resent because Telegram
+does not support idempotency keys. Telegram delivery and Redis state updates
+cannot be atomic together, so a Redis failure after Telegram accepts a message
+can still leave delivery uncertain; exactly-once delivery is not guaranteed.
+The contact form's email and Telegram delivery remain independent and use the
+same worker.
 
-Express trusts one reverse-proxy hop (`app.set("trust proxy", 1)`) for Render.
-Render forwards public requests to the service, which is not directly reachable
-on its listening port. Express resolves `req.ip` from the trusted forwarding
-chain; the app does not read arbitrary `X-Forwarded-For` values itself.
-Addresses are normalized and only public unicast IPs are looked up. Private,
-reserved, invalid, and missing addresses are rejected. Raw IPs are used only
-transiently for lookup and hashed for rate limiting; they are not stored,
-logged, or sent to Telegram. No GPS is collected and no external geolocation
-service is called. Only country and city are retained; database coordinates
-are discarded.
+### Client IP and trusted proxies
 
-The `geoip-lite` package contains the local database under
-`node_modules/geoip-lite/data`; `npm ci` on Render installs these files with the
-package. The web service build runs `npm run verify:geoip` and fails if the
-database files or reader are unavailable. The bundled snapshot may be stale;
-updating it requires a MaxMind GeoLite license key and the package's official
-`updatedb` process. No MaxMind key is required for the bundled database.
-Runtime diagnostics report database availability, trusted IP source/class,
-and lookup status without exposing the address. If city data is missing but
-country is found, the notification shows the country as the approximate
-location.
+The web server uses Express's `req.ip` by default, which resolves
+`X-Forwarded-For` according to the trusted proxy hop count. The optional
+`CLIENT_IP_HEADER` setting supports `x-real-ip`, `cf-connecting-ip`, and
+`forwarded` when the selected proxy is configured to overwrite/sanitize that
+header. Alternative headers are ignored unless explicitly selected and
+Express sees a forwarded proxy chain; no arbitrary header is used as an
+automatic fallback. For the Render web service, `render.yaml` sets
+`TRUST_PROXY_HOPS=1` and `CLIENT_IP_HEADER=express`, matching the documented
+public load-balancer-to-service path. The Node service listens on `0.0.0.0`
+and Render's service port is not directly reachable from the public internet.
 
-The contact API remains available when analytics is disabled or unavailable.
-Approximate location is added to contact email and Telegram notifications only
-after explicit consent and when the local lookup returns a result. Automated
-tests include both the real bundled database and mocked failure conditions;
-they do not verify the Render production IP chain or real visitor locations.
+`TRUST_PROXY_HOPS` must be an integer from 0 to 8. Local development defaults
+to 0; Render sets it to 1. Do not increase it just to make a private address
+disappear: Express hop-count trust is safe only when every path to the app has
+that exact number of proxy hops. If an additional CDN/proxy (such as Cloudflare)
+is enabled, verify its forwarding behavior and all public ingress paths before
+changing the hop count or setting `CLIENT_IP_HEADER=cf-connecting-ip`.
+Configure the proxy to overwrite the selected header and prevent bypass paths
+(including the Render hostname, if required). Render's default `onrender.com`
+hostname can remain reachable alongside a custom domain unless explicitly
+disabled.
 
-The analytics API requires the existing Upstash Redis configuration. The
-Render blueprint enables it by default in production; set
-`VISITOR_TRACKING_ENABLED=false` on the web service to turn it off.
-Required Render settings remain `NODE_ENV=production`,
-`VISITOR_TRACKING_ENABLED=true`, the Telegram credentials, and Upstash Redis
-credentials. No new secret is needed for the bundled database.
+For a selected non-public address, server logs and owner-only Telegram alerts
+include only the selected address class, forwarding-chain length, and each
+forwarded address's class (public/private/invalid), never the addresses
+themselves. GeoIP refuses private, reserved, loopback, link-local, multicast,
+invalid, and missing addresses. The public tracking API does not return
+internal proxy or GeoIP diagnostics.
+
+The `geoip-lite` package supplies the local database under
+`node_modules/geoip-lite/data`; Render's build runs `npm run verify:geoip` and
+fails if the database files or reader are unavailable. Results include actual
+country, country code, city when available, and region code when present.
+Country remains available if city data is missing. Raw IP is used transiently
+for lookup and hashed for rate limiting; it is not stored, logged, or sent to
+Telegram. Database coordinates are discarded; no GPS is collected and no
+external geolocation service is called. The bundled database may be stale and
+should be updated only through the package's supported GeoLite update process
+with a properly licensed MaxMind account.
+
+### Render setup and known limits
+
+`render.yaml` defines a web service (build: install dependencies, verify
+GeoIP, build Vite; start: `npm start`; health check: `/healthz`) and a
+background worker for contact and visitor notification delivery. Configure `NODE_ENV`,
+`VISITOR_TRACKING_ENABLED`, `TRUST_PROXY_HOPS=1`,
+`CLIENT_IP_HEADER=express`, the Telegram bot token/chat ID, and both Upstash
+Redis credentials in the Render dashboard. Email delivery also requires
+`RESEND_API_KEY` and `RESEND_FROM_EMAIL`. `.env.example` contains variable
+names only; do not commit real credentials.
+
+The reported `clientIpClass=private` means the address selected by Express
+from its trusted chain was non-public. That alone cannot distinguish a visitor
+using a VPN/private network from a proxy-hop mismatch. The sanitized
+`forwardedChainClasses` diagnostic added here will distinguish a chain such as
+`public,private` from a chain containing only a private address. This change
+has not been tested against the live Render deployment because no Render
+service URL or deployment access is available in this repository. Do not claim
+the production IP chain is fixed until a real public request's Render logs are
+checked.
+
+The current Redis visitor service is not an analytics warehouse: it does not
+provide visitor counts, returning-visitor identification, date-filtered
+statistics, or a protected admin dashboard. No admin auth or dashboard exists
+in the project, so none is exposed or newly invented here.
 
 ## Before publishing (nothing is invented — fill in what you want shown)
 

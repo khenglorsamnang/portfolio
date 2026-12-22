@@ -13,6 +13,8 @@ import { createVisitorRouter } from "./visitor-service.js";
 import {
   geoDatabaseDiagnostics,
   lookupApproximateLocation,
+  parseClientIpHeader,
+  parseTrustProxyHops,
 } from "./visitor-location.js";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -27,12 +29,26 @@ const redis =
 const resend = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 const senders = createNotificationSenders({ env, resend });
 const app = express();
+const trustProxyHops = parseTrustProxyHops(
+  env.TRUST_PROXY_HOPS,
+  env.NODE_ENV === "production" ? 1 : 0,
+);
+const clientIpHeader = parseClientIpHeader(env.CLIENT_IP_HEADER);
 
 app.disable("x-powered-by");
-// Render routes public traffic through one load-balancer hop and does not expose
-// the service port directly; Express then resolves req.ip from trusted XFF data.
-app.set("trust proxy", 1);
+app.set("trust proxy", trustProxyHops);
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "geolocation=(), camera=(), microphone=()");
+  if (env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=15552000");
+  }
+  next();
+});
 app.use(express.json({ limit: "12kb", strict: true }));
+app.get("/healthz", (_req, res) => res.status(200).json({ status: "ok" }));
 app.use(
   "/api/contact",
   createContactRouter({
@@ -40,6 +56,8 @@ app.use(
     sendEmail: senders.email,
     sendTelegram: senders.telegram,
     geoLookup: lookupApproximateLocation,
+    clientIpHeader,
+    trustProxyHops,
     env,
   }),
 );
@@ -48,6 +66,8 @@ app.use(
   createVisitorRouter({
     redis,
     sendTelegram: senders.visitor,
+    clientIpHeader,
+    trustProxyHops,
     env,
   }),
 );
@@ -96,6 +116,8 @@ const server = app.listen(port, "0.0.0.0", () => {
   console.info(
     JSON.stringify({
       event: "geo_database_runtime_status",
+      clientIpHeader,
+      trustProxyHops,
       ...geoDatabaseDiagnostics,
     }),
   );

@@ -239,7 +239,9 @@ export function createNotificationSenders({
         "NEW PORTFOLIO VISITOR",
         "",
         `Country: ${visitor.location?.country || "Unavailable"}`,
+        `Country Code: ${visitor.location?.countryCode || "Unavailable"}`,
         `City: ${visitor.location?.city || "Unavailable"}`,
+        `Region: ${visitor.location?.region || "Unavailable"}`,
         `Location: ${place || "Unavailable"} (approximate IP-based location)`,
         `Page: ${visitor.page}`,
         `Device: ${visitor.device}`,
@@ -247,7 +249,7 @@ export function createNotificationSenders({
         `Time: ${visitor.visitedAt}`,
         `Referrer: ${visitor.referrerDomain}`,
         "",
-        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, path=${diagnostics.geoDatabasePathConfigured ? "configured" : "missing"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
+        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, forwardedHops=${diagnostics.forwardedChainLength ?? 0}, forwardedClasses=${diagnostics.forwardedChainClasses?.join(",") || "none"}, trustProxyHops=${diagnostics.trustProxyHops ?? "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
       ].join("\n");
       return sendTelegramText(text);
     },
@@ -411,6 +413,8 @@ export function createContactRouter({
   sendEmail,
   sendTelegram,
   geoLookup = () => null,
+  clientIpHeader = "express",
+  trustProxyHops = 1,
   env = process.env,
   logger = console,
 }) {
@@ -453,7 +457,10 @@ export function createContactRouter({
         env.NODE_ENV === "production" &&
         env.VISITOR_TRACKING_ENABLED !== "false"
       ) {
-        const clientIp = getClientIpFromRequest(req);
+        const clientIp = getClientIpFromRequest(req, {
+          clientIpHeader,
+          trustProxyHops,
+        });
         let lookupResult = {
           location: null,
           geoLookupStatus: "database_unavailable",
@@ -473,6 +480,10 @@ export function createContactRouter({
               event: "contact_location_lookup_failed",
               clientIpSource: clientIp.clientIpSource,
               clientIpClass: clientIp.clientIpClass,
+              clientIpHeader,
+              forwardedChainLength: clientIp.forwardedChainLength,
+              forwardedChainClasses: clientIp.forwardedChainClasses,
+              trustProxyHops,
               geoLookupStatus: lookupResult.geoLookupStatus,
             }),
           );

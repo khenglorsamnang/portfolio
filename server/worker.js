@@ -6,6 +6,10 @@ import {
   createNotificationSenders,
   processContactDelivery,
 } from "./contact-service.js";
+import {
+  processVisitorNotification,
+  visitorNotificationQueueKey,
+} from "./visitor-service.js";
 
 const env = process.env;
 if (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN) {
@@ -30,17 +34,24 @@ process.on("SIGINT", () => {
 
 while (running) {
   try {
-    const due = await redis.zrange(contactQueueKey, 0, Date.now(), {
-      byScore: true,
-      offset: 0,
-      count: 10,
-    });
-    if (!due.length) {
+    const [contactDue, visitorDue] = await Promise.all([
+      redis.zrange(contactQueueKey, 0, Date.now(), {
+        byScore: true,
+        offset: 0,
+        count: 10,
+      }),
+      redis.zrange(visitorNotificationQueueKey, 0, Date.now(), {
+        byScore: true,
+        offset: 0,
+        count: 10,
+      }),
+    ]);
+    if (!contactDue.length && !visitorDue.length) {
       await sleep(5000);
       continue;
     }
 
-    for (const id of due) {
+    for (const id of contactDue) {
       if (!running) break;
       try {
         await processContactDelivery(String(id), {
@@ -58,10 +69,27 @@ while (running) {
         );
       }
     }
+    for (const id of visitorDue) {
+      if (!running) break;
+      try {
+        await processVisitorNotification(String(id), {
+          redis,
+          sendTelegram: senders.visitor,
+        });
+      } catch {
+        console.error(
+          JSON.stringify({
+            event: "visitor_worker_job_failed",
+            sessionHash: String(id),
+            errorCode: "worker_job_error",
+          }),
+        );
+      }
+    }
   } catch {
     console.error(
       JSON.stringify({
-        event: "contact_worker_poll_failed",
+        event: "notification_worker_poll_failed",
         errorCode: "queue_unavailable",
       }),
     );

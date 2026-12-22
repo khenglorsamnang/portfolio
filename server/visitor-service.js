@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import { originAllowed } from "./contact-service.js";
 import {
@@ -14,10 +14,27 @@ export { lookupApproximateLocation } from "./visitor-location.js";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
 const RATE_WINDOW_SECONDS = 15 * 60;
 const RATE_LIMIT = 40;
+const MAX_NOTIFICATION_ATTEMPTS = 8;
+const VISITOR_QUEUE_KEY = "portfolio:visitor:notification-queue";
+const NOTIFICATION_RECORD_PREFIX = "portfolio:visitor:notification:";
+const NOTIFICATION_LOCK_PREFIX = "portfolio:visitor:notification-lock:";
 const VISIT_RATE_SCRIPT = `
   local count = redis.call('INCR', KEYS[1])
   if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
   return count
+`;
+const ENQUEUE_NOTIFICATION_SCRIPT = `
+  local queued = redis.call('SET', KEYS[1], 'queued', 'NX', 'EX', ARGV[1])
+  if not queued then return 0 end
+  redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[1])
+  redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])
+  return 1
+`;
+const RELEASE_NOTIFICATION_LOCK_SCRIPT = `
+  if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+  end
+  return 0
 `;
 const PAGE_LABELS = {
   home: "Home",
@@ -30,6 +47,17 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function hash(value) {
   return createHash("sha256").update(value || "unknown").digest("hex");
+}
+
+function notificationRetryDelay(attempts) {
+  return Math.min(30000 * 2 ** Math.max(0, attempts - 1), 6 * 60 * 60 * 1000);
+}
+
+function notificationErrorCode(error) {
+  return typeof error?.code === "string" &&
+    /^[a-z0-9_]{1,60}$/i.test(error.code)
+    ? error.code
+    : "telegram_delivery_failed";
 }
 
 function isLocalRequest(req, clientIp) {
@@ -117,6 +145,8 @@ export function createVisitorRouter({
   redis,
   sendTelegram,
   geoLookup,
+  clientIpHeader = "express",
+  trustProxyHops = 1,
   env = process.env,
   logger = console,
 }) {
@@ -144,11 +174,15 @@ export function createVisitorRouter({
     }
 
     const { sessionId, page } = validation.value;
-    const clientIp = getClientIpFromRequest(req);
+    const clientIp = getClientIpFromRequest(req, {
+      clientIpHeader,
+      trustProxyHops,
+    });
     const sessionHash = hash(sessionId);
     const clientHash = hash(clientIp.address || "missing");
     const sessionKey = `portfolio:visitor:session:${sessionHash}`;
     const notificationKey = `portfolio:visitor:notified:${sessionHash}`;
+    const notificationRecordKey = `${NOTIFICATION_RECORD_PREFIX}${sessionHash}`;
     const rateKey = `portfolio:visitor:rate:${clientHash}`;
 
     try {
@@ -163,16 +197,24 @@ export function createVisitorRouter({
         res.set("Retry-After", String(RATE_WINDOW_SECONDS));
         return res.status(429).json({ error: "Too many visit events." });
       }
+      if (clientIp.clientIpClass !== "public") {
+        logger.warn?.(
+          JSON.stringify({
+            event: "visitor_client_ip_not_public",
+            clientIpSource: clientIp.clientIpSource,
+            clientIpClass: clientIp.clientIpClass,
+            clientIpHeader,
+            forwardedChainLength: clientIp.forwardedChainLength,
+            forwardedChainClasses: clientIp.forwardedChainClasses,
+            trustProxyHops,
+          }),
+        );
+      }
 
       await redis.sadd(sessionKey, page);
       await redis.expire(sessionKey, SESSION_TTL_SECONDS);
 
-      const firstVisit = await redis.set(
-        notificationKey,
-        "sent",
-        { nx: true, ex: SESSION_TTL_SECONDS },
-      );
-      if (firstVisit) {
+      if (!(await redis.get(notificationKey))) {
         const userAgent = req.get("user-agent") || "";
         const geoLookupResult = lookupApproximateLocation(
           clientIp.address,
@@ -182,6 +224,10 @@ export function createVisitorRouter({
           ...geoDatabaseDiagnostics,
           clientIpSource: clientIp.clientIpSource,
           clientIpClass: clientIp.clientIpClass,
+          clientIpHeader,
+          forwardedChainLength: clientIp.forwardedChainLength,
+          forwardedChainClasses: clientIp.forwardedChainClasses,
+          trustProxyHops,
           geoLookupStatus: geoLookupResult.geoLookupStatus,
         };
         logger.info?.(
@@ -203,23 +249,21 @@ export function createVisitorRouter({
           ),
           diagnostics,
         };
-        try {
-          await sendTelegram(visitor);
-        } catch {
-          logger.error(
-            JSON.stringify({
-              event: "visitor_notification_failed",
+        const enqueued = Number(
+          await redis.eval(
+            ENQUEUE_NOTIFICATION_SCRIPT,
+            [notificationKey, notificationRecordKey, VISITOR_QUEUE_KEY],
+            [
+              String(SESSION_TTL_SECONDS),
+              JSON.stringify({ visitor, attempts: 0 }),
+              String(Date.now()),
               sessionHash,
-              errorCode: "telegram_delivery_failed",
-            }),
-          );
-          return res
-            .status(202)
-            .json({ ok: true, notification: "FAILED", ...diagnostics });
+            ],
+          ),
+        );
+        if (enqueued) {
+          return res.status(201).json({ ok: true, notification: "QUEUED" });
         }
-        return res
-          .status(201)
-          .json({ ok: true, notification: "SENT", ...diagnostics });
       }
 
       return res.status(200).json({ ok: true, notification: "DUPLICATE" });
@@ -238,4 +282,110 @@ export function createVisitorRouter({
   return router;
 }
 
+export async function processVisitorNotification(
+  sessionHash,
+  { redis, sendTelegram, logger = console, now = Date.now },
+) {
+  if (!/^[0-9a-f]{64}$/i.test(sessionHash)) {
+    throw new Error("Invalid visitor notification ID.");
+  }
+  const recordKey = `${NOTIFICATION_RECORD_PREFIX}${sessionHash}`;
+  const notificationKey = `portfolio:visitor:notified:${sessionHash}`;
+  const lockKey = `${NOTIFICATION_LOCK_PREFIX}${sessionHash}`;
+  const lockToken = randomUUID();
+  const acquired = await redis.set(lockKey, lockToken, { nx: true, ex: 30 });
+  if (!acquired) return { status: "locked" };
+
+  try {
+    const notificationStatus = await redis.get(notificationKey);
+    if (notificationStatus === "sent" || notificationStatus === "failed") {
+      await redis.del(recordKey);
+      await redis.zrem(VISITOR_QUEUE_KEY, sessionHash);
+      return { status: notificationStatus };
+    }
+    const stored = await redis.get(recordKey);
+    if (!stored) {
+      await redis.zrem(VISITOR_QUEUE_KEY, sessionHash);
+      return null;
+    }
+
+    let record;
+    try {
+      record = typeof stored === "object" ? stored : JSON.parse(stored);
+    } catch {
+      await redis.set(notificationKey, "failed", { ex: SESSION_TTL_SECONDS });
+      await redis.del(recordKey);
+      await redis.zrem(VISITOR_QUEUE_KEY, sessionHash);
+      logger.error?.(
+        JSON.stringify({
+          event: "visitor_notification_failed",
+          sessionHash,
+          errorCode: "invalid_queue_record",
+        }),
+      );
+      return { status: "failed" };
+    }
+
+    let deliveryError;
+    try {
+      await sendTelegram(record.visitor);
+    } catch (error) {
+      deliveryError = error;
+    }
+
+    if (deliveryError) {
+      const attempts = Number(record.attempts || 0) + 1;
+      if (
+        deliveryError?.retryable === true &&
+        attempts < MAX_NOTIFICATION_ATTEMPTS
+      ) {
+        record.attempts = attempts;
+        await redis.set(recordKey, JSON.stringify(record), {
+          ex: SESSION_TTL_SECONDS,
+        });
+        await redis.zadd(VISITOR_QUEUE_KEY, {
+          score: now() + notificationRetryDelay(attempts),
+          member: sessionHash,
+        });
+        logger.warn?.(
+          JSON.stringify({
+            event: "visitor_notification_retry_scheduled",
+            sessionHash,
+            attempt: attempts,
+            errorCode: notificationErrorCode(deliveryError),
+          }),
+        );
+        return { status: "retrying", attempts };
+      }
+
+      await redis.set(notificationKey, "failed", { ex: SESSION_TTL_SECONDS });
+      await redis.del(recordKey);
+      await redis.zrem(VISITOR_QUEUE_KEY, sessionHash);
+      logger.error?.(
+        JSON.stringify({
+          event: "visitor_notification_failed",
+          sessionHash,
+          attempt: attempts,
+          errorCode: notificationErrorCode(deliveryError),
+        }),
+      );
+      return { status: "failed", attempts };
+    }
+
+    await redis.set(notificationKey, "sent", { ex: SESSION_TTL_SECONDS });
+    await redis.del(recordKey);
+    await redis.zrem(VISITOR_QUEUE_KEY, sessionHash);
+    logger.info?.(
+      JSON.stringify({
+        event: "visitor_notification_sent",
+        sessionHash,
+      }),
+    );
+    return { status: "sent" };
+  } finally {
+    await redis.eval(RELEASE_NOTIFICATION_LOCK_SCRIPT, [lockKey], [lockToken]);
+  }
+}
+
+export const visitorNotificationQueueKey = VISITOR_QUEUE_KEY;
 export const visitorSessionTtlSeconds = SESSION_TTL_SECONDS;

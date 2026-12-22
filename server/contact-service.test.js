@@ -165,7 +165,12 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
 
   assert.equal(
     await senders.visitor({
-      location: { country: "Cambodia", city: "Phnom Penh" },
+      location: {
+        country: "Cambodia",
+        countryCode: "KH",
+        city: "Phnom Penh",
+        region: "12",
+      },
       ip: "8.8.8.8",
       page: "Projects",
       device: "Desktop",
@@ -185,7 +190,9 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
   );
   assert.match(message, /NEW PORTFOLIO VISITOR/);
   assert.match(message, /Country: Cambodia/);
+  assert.match(message, /Country Code: KH/);
   assert.match(message, /City: Phnom Penh/);
+  assert.match(message, /Region: 12/);
   assert.match(message, /Location: Phnom Penh, Cambodia/);
   assert.match(message, /Page: Projects/);
   assert.match(message, /Device: Desktop/);

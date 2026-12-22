@@ -3,6 +3,7 @@ services:
     name: kheng-lorsamnang-portfolio
     runtime: node
     plan: starter
+    healthCheckPath: /healthz
     buildCommand: npm ci --include=dev && npm run verify:geoip && npm run build
     startCommand: npm start
     envVars: &contact-env
@@ -12,6 +13,10 @@ services:
         value: production
       - key: VISITOR_TRACKING_ENABLED
         value: "true"
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: CLIENT_IP_HEADER
+        value: express
       - key: RESEND_API_KEY
         sync: false
       - key: RESEND_FROM_EMAIL
