@@ -83,9 +83,11 @@ derives device and browser labels from the user agent, and queues at most one
 visitor alert per session. Telegram delivery runs in the background worker, so
 it does not delay the tracking response or page navigation. Explicitly
 retryable Telegram rate-limit errors are retried with exponential backoff (up
-to eight attempts);
-ambiguous delivery failures are not automatically resent because Telegram
-does not support idempotency keys. Telegram delivery and Redis state updates
+to eight attempts). Worker logs record success/failure and safe error codes,
+HTTP status, Telegram error code, or transport code when available; they never
+log the bot token or provider error message. Ambiguous delivery failures are
+not automatically resent because Telegram does not support idempotency keys.
+Telegram delivery and Redis state updates
 cannot be atomic together, so a Redis failure after Telegram accepts a message
 can still leave delivery uncertain; exactly-once delivery is not guaranteed.
 The contact form's email and Telegram delivery remain independent and use the
@@ -99,28 +101,36 @@ The web server uses Express's `req.ip` by default, which resolves
 `forwarded` when the selected proxy is configured to overwrite/sanitize that
 header. Alternative headers are ignored unless explicitly selected and
 Express sees a forwarded proxy chain; no arbitrary header is used as an
-automatic fallback. For the Render web service, `render.yaml` sets
-`TRUST_PROXY_HOPS=1` and `CLIENT_IP_HEADER=express`, matching the documented
-public load-balancer-to-service path. The Node service listens on `0.0.0.0`
-and Render's service port is not directly reachable from the public internet.
+automatic fallback. For the Render web service, `render.yaml` currently sets
+`TRUST_PROXY_HOPS=1` and `CLIENT_IP_HEADER=express`. Render documents that its
+load balancer terminates TLS and forwards requests, and that the service port
+is not directly reachable from the public internet; it does not document the
+exact `X-Forwarded-For` hop count or sanitization behavior needed to establish
+which forwarded address is the visitor.
 
 `TRUST_PROXY_HOPS` must be an integer from 0 to 8. Local development defaults
-to 0; Render sets it to 1. Do not increase it just to make a private address
-disappear: Express hop-count trust is safe only when every path to the app has
-that exact number of proxy hops. If an additional CDN/proxy (such as Cloudflare)
-is enabled, verify its forwarding behavior and all public ingress paths before
-changing the hop count or setting `CLIENT_IP_HEADER=cf-connecting-ip`.
-Configure the proxy to overwrite the selected header and prevent bypass paths
-(including the Render hostname, if required). Render's default `onrender.com`
-hostname can remain reachable alongside a custom domain unless explicitly
-disabled.
+to 0; Render currently sets it to 1. Express counts from the socket outward:
+the socket remote address is hop 0, then `X-Forwarded-For` is walked right to
+left. A numeric hop setting is safe only when every ingress path has that same
+verified proxy topology and the edge prevents client-supplied forwarding data
+from being mistaken for a proxy-added value. Never change the hop count just
+to obtain a public address. If an additional CDN/proxy (such as Cloudflare) is
+enabled, verify forwarding behavior and every public ingress path before
+changing the count or selecting `CLIENT_IP_HEADER=cf-connecting-ip`.
+Configure the proxy to overwrite/sanitize forwarding headers and prevent
+bypass paths (including the Render hostname, if required). Render's default
+`onrender.com` hostname can remain reachable alongside a custom domain unless
+explicitly disabled.
 
 For a selected non-public address, server logs and owner-only Telegram alerts
-include only the selected address class, forwarding-chain length, and each
-forwarded address's class (public/private/invalid), never the addresses
-themselves. GeoIP refuses private, reserved, loopback, link-local, multicast,
-invalid, and missing addresses. The public tracking API does not return
-internal proxy or GeoIP diagnostics.
+include only the selected/socket address classes, forwarding-chain length, and
+each forwarded address's class (public/private/invalid), never the addresses
+themselves. Forwarded chains with invalid entries or more than eight entries
+are rejected for IP lookup. This syntactic validation does not establish that
+the proxy chain is trusted; the hop count and edge header-sanitization behavior
+must still be verified. GeoIP refuses private, reserved, loopback, link-local,
+multicast, invalid, and missing addresses. The public tracking API does not
+return internal proxy or GeoIP diagnostics.
 
 The `geoip-lite` package supplies the local database under
 `node_modules/geoip-lite/data`; Render's build runs `npm run verify:geoip` and
@@ -144,15 +154,17 @@ Redis credentials in the Render dashboard. Email delivery also requires
 `RESEND_API_KEY` and `RESEND_FROM_EMAIL`. `.env.example` contains variable
 names only; do not commit real credentials.
 
-The reported `clientIpClass=private` means the address selected by Express
-from its trusted chain was non-public. That alone cannot distinguish a visitor
-using a VPN/private network from a proxy-hop mismatch. The sanitized
-`forwardedChainClasses` diagnostic added here will distinguish a chain such as
-`public,private` from a chain containing only a private address. This change
-has not been tested against the live Render deployment because no Render
-service URL or deployment access is available in this repository. Do not claim
-the production IP chain is fixed until a real public request's Render logs are
-checked.
+The supplied production diagnostic has `forwardedChainClasses=public,public,private`
+and `trustProxyHops=1`. For that exact chain, Express hop counts 1, 2, and 3
+select the rightmost private, middle public, and leftmost public value,
+respectively. The classifications alone do not prove which public address is
+the visitor or whether a public value was supplied by the client. The
+additional `socketIpClass` diagnostic helps identify the socket-side proxy
+class, but still does not expose raw addresses. Keep the Render value unchanged
+until the owner verifies the proxy-added chain, header sanitization, and
+consistent hop count across all ingress paths. Then set the Render
+`TRUST_PROXY_HOPS` environment variable to that verified count; local
+development remains independently configured at 0.
 
 The current Redis visitor service is not an analytics warehouse: it does not
 provide visitor counts, returning-visitor identification, date-filtered

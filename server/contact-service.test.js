@@ -141,6 +141,7 @@ test("Telegram sender validates the official API response", async () => {
     request.url,
     "https://api.telegram.org/bottest-token/sendMessage",
   );
+  assert.equal(request.body.chat_id, "123");
   assert.match(request.body.text, /NEW PORTFOLIO MESSAGE/);
   assert.match(request.body.text, /Portfolio Contact Form/);
   assert.match(request.body.text, /Phnom Penh, Cambodia/);
@@ -183,6 +184,7 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
         geoReaderInitialized: true,
         clientIpSource: "x-forwarded-for",
         clientIpClass: "public",
+        socketIpClass: "private",
         geoLookupStatus: "success",
       },
     }),
@@ -198,21 +200,128 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
   assert.match(message, /Device: Desktop/);
   assert.match(message, /Browser: Chrome/);
   assert.match(message, /Referrer: search\.example/);
+  assert.match(message, /socketIpClass=private/);
   assert.match(message, /geoLookupStatus=success/);
   assert.equal(message.includes("8.8.8.8"), false);
+});
+
+test("Telegram configuration errors identify the missing setting without exposing values", async () => {
+  const missingToken = createNotificationSenders({
+    env: { TELEGRAM_CHAT_ID: "123" },
+  });
+  await assert.rejects(
+    missingToken.visitor({}),
+    (error) => error.code === "telegram_bot_token_missing",
+  );
+
+  const missingChat = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token" },
+  });
+  await assert.rejects(
+    missingChat.visitor({}),
+    (error) => error.code === "telegram_chat_id_missing",
+  );
+});
+
+test("Telegram rejection reports safe status and retries only rate limits", async () => {
+  const rateLimited = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 429,
+      async json() {
+        return {
+          ok: false,
+          error_code: 429,
+          description: "Too many requests",
+        };
+      },
+    }),
+  });
+  await assert.rejects(
+    rateLimited.visitor({}),
+    (error) =>
+      error.code === "telegram_rejected" &&
+      error.httpStatus === 429 &&
+      error.telegramErrorCode === 429 &&
+      error.retryable === true &&
+      error.message === "telegram_rejected",
+  );
+
+  const unauthorized = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 401,
+      async json() {
+        return { ok: false, error_code: 401, description: "Unauthorized" };
+      },
+    }),
+  });
+  await assert.rejects(
+    unauthorized.visitor({}),
+    (error) =>
+      error.code === "telegram_rejected" &&
+      error.httpStatus === 401 &&
+      error.telegramErrorCode === 401 &&
+      error.retryable === false,
+  );
+});
+
+test("Telegram sender rejects malformed and unconfirmed API responses", async () => {
+  const missingMessageId = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, result: {} };
+      },
+    }),
+  });
+  await assert.rejects(
+    missingMessageId.visitor({}),
+    (error) =>
+      error.code === "telegram_rejected" &&
+      error.httpStatus === 200 &&
+      error.retryable === false,
+  );
+
+  const invalidJson = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async () => ({
+      ok: false,
+      status: 502,
+      async json() {
+        throw new Error("upstream response body");
+      },
+    }),
+  });
+  await assert.rejects(
+    invalidJson.visitor({}),
+    (error) =>
+      error.code === "telegram_invalid_response" &&
+      error.httpStatus === 502 &&
+      error.message === "telegram_invalid_response",
+  );
 });
 
 test("Telegram network errors are not automatically retried because acceptance is ambiguous", async () => {
   const senders = createNotificationSenders({
     env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
     fetchImpl: async () => {
-      throw new Error("network timeout");
+      throw Object.assign(new Error("network timeout"), {
+        cause: { code: "ECONNRESET" },
+      });
     },
   });
   await assert.rejects(
     senders.telegram(makeRecord()),
     (error) =>
-      error.code === "telegram_network_error" && error.retryable === false,
+      error.code === "telegram_network_error" &&
+      error.networkCode === "ECONNRESET" &&
+      error.retryable === false &&
+      error.message === "telegram_network_error",
   );
 });
 

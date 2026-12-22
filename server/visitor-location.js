@@ -172,6 +172,17 @@ export function getClientIpFromRequest(
   { clientIpHeader = "express", trustProxyHops = 1 } = {},
 ) {
   const forwardedAddresses = Array.isArray(req.ips) ? req.ips : [];
+  const forwardedFor = getHeader(req, "x-forwarded-for");
+  const rawForwardedChain =
+    typeof forwardedFor === "string" && forwardedFor.trim()
+      ? forwardedFor.split(",").map((address) => address.trim())
+      : [];
+  const forwardedChainValid =
+    rawForwardedChain.length <= 8 &&
+    rawForwardedChain.every((address) => {
+      const { clientIpClass } = normalizeClientIp(address);
+      return clientIpClass !== "invalid" && clientIpClass !== "missing";
+    });
   let rawIp = req.ip || req.socket?.remoteAddress || "";
   let clientIpSource =
     req.ip && forwardedAddresses.length > 0 ? "x-forwarded-for" : "socket";
@@ -189,19 +200,18 @@ export function getClientIpFromRequest(
       clientIpSource = clientIpHeader;
     }
   }
-  const forwardedFor = getHeader(req, "x-forwarded-for");
-  const forwardedChainClasses =
-    typeof forwardedFor === "string"
-      ? forwardedFor
-          .split(",")
-          .slice(0, 8)
-          .map((address) => normalizeClientIp(address).clientIpClass)
-      : [];
+  const forwardedChainClasses = rawForwardedChain
+    .slice(0, 8)
+    .map((address) => normalizeClientIp(address).clientIpClass);
+  const normalizedAddress = normalizeClientIp(rawIp);
   return {
-    ...normalizeClientIp(rawIp),
+    ...(forwardedChainValid
+      ? normalizedAddress
+      : { address: null, clientIpClass: "invalid" }),
     clientIpSource,
-    forwardedChainLength: forwardedChainClasses.length,
+    forwardedChainLength: rawForwardedChain.length,
     forwardedChainClasses,
+    forwardedChainValid,
   };
 }
 
@@ -247,20 +257,21 @@ export function lookupApproximateLocation(
     // Keep the database country code if it cannot be localized.
   }
 
+  const city =
+    typeof result.city === "string" && result.city.trim()
+      ? result.city.trim().slice(0, 100)
+      : null;
   return {
     location: {
       country,
       countryCode: result.country,
-      city:
-        typeof result.city === "string" && result.city.trim()
-          ? result.city.trim().slice(0, 100)
-          : null,
+      city,
       region:
         typeof result.region === "string" && result.region.trim()
           ? result.region.trim().slice(0, 100)
           : null,
       source: "GeoIP",
     },
-    geoLookupStatus: result.city ? "success" : "city_not_found",
+    geoLookupStatus: city ? "success" : "city_not_found",
   };
 }

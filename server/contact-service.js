@@ -31,11 +31,28 @@ const RELEASE_LOCK_SCRIPT = `
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export class DeliveryError extends Error {
-  constructor(code, { retryable = false } = {}) {
+  constructor(
+    code,
+    {
+      retryable = false,
+      httpStatus,
+      telegramErrorCode,
+      networkCode,
+    } = {},
+  ) {
     super(code);
     this.name = "DeliveryError";
     this.code = code;
     this.retryable = retryable;
+    this.httpStatus = Number.isInteger(httpStatus) ? httpStatus : undefined;
+    this.telegramErrorCode = Number.isInteger(telegramErrorCode)
+      ? telegramErrorCode
+      : undefined;
+    this.networkCode =
+      typeof networkCode === "string" &&
+      /^[a-z0-9_-]{1,40}$/i.test(networkCode)
+        ? networkCode
+        : undefined;
   }
 }
 
@@ -98,11 +115,10 @@ export function createNotificationSenders({
   fetchImpl = fetch,
 }) {
   const sendTelegramText = async (text) => {
-    const token = env.TELEGRAM_BOT_TOKEN;
-    const chatId = env.TELEGRAM_CHAT_ID;
-    if (!token || !chatId) {
-      throw new DeliveryError("telegram_not_configured");
-    }
+    const token = env.TELEGRAM_BOT_TOKEN?.trim();
+    const chatId = env.TELEGRAM_CHAT_ID?.trim();
+    if (!token) throw new DeliveryError("telegram_bot_token_missing");
+    if (!chatId) throw new DeliveryError("telegram_chat_id_missing");
 
     let response;
     try {
@@ -119,15 +135,23 @@ export function createNotificationSenders({
           signal: AbortSignal.timeout(10000),
         },
       );
-    } catch {
-      throw new DeliveryError("telegram_network_error");
+    } catch (error) {
+      const code = error?.cause?.code || error?.code;
+      throw new DeliveryError("telegram_network_error", {
+        networkCode:
+          typeof code === "string" && /^[a-z0-9_-]{1,40}$/i.test(code)
+            ? code
+            : undefined,
+      });
     }
 
     let result;
     try {
       result = await response.json();
     } catch {
-      throw new DeliveryError("telegram_invalid_response");
+      throw new DeliveryError("telegram_invalid_response", {
+        httpStatus: response.status,
+      });
     }
     if (
       !response.ok ||
@@ -136,6 +160,8 @@ export function createNotificationSenders({
     ) {
       throw new DeliveryError("telegram_rejected", {
         retryable: response.status === 429,
+        httpStatus: response.status,
+        telegramErrorCode: result?.error_code,
       });
     }
     return String(result.result.message_id);
@@ -249,7 +275,7 @@ export function createNotificationSenders({
         `Time: ${visitor.visitedAt}`,
         `Referrer: ${visitor.referrerDomain}`,
         "",
-        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, forwardedHops=${diagnostics.forwardedChainLength ?? 0}, forwardedClasses=${diagnostics.forwardedChainClasses?.join(",") || "none"}, trustProxyHops=${diagnostics.trustProxyHops ?? "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
+        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, socketIpClass=${diagnostics.socketIpClass || "unknown"}, forwardedHops=${diagnostics.forwardedChainLength ?? 0}, forwardedClasses=${diagnostics.forwardedChainClasses?.join(",") || "none"}, forwardedChainValid=${diagnostics.forwardedChainValid ?? "unknown"}, trustProxyHops=${diagnostics.trustProxyHops ?? "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
       ].join("\n");
       return sendTelegramText(text);
     },

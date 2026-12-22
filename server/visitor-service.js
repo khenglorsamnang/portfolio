@@ -7,6 +7,7 @@ import {
   hasAnalyticsConsent,
   isLoopbackIp,
   lookupApproximateLocation,
+  normalizeClientIp,
 } from "./visitor-location.js";
 
 export { lookupApproximateLocation } from "./visitor-location.js";
@@ -58,6 +59,23 @@ function notificationErrorCode(error) {
     /^[a-z0-9_]{1,60}$/i.test(error.code)
     ? error.code
     : "telegram_delivery_failed";
+}
+
+function notificationErrorDetails(error) {
+  const details = { errorCode: notificationErrorCode(error) };
+  if (Number.isInteger(error?.httpStatus)) {
+    details.httpStatus = error.httpStatus;
+  }
+  if (Number.isInteger(error?.telegramErrorCode)) {
+    details.telegramErrorCode = error.telegramErrorCode;
+  }
+  if (
+    typeof error?.networkCode === "string" &&
+    /^[a-z0-9_-]{1,40}$/i.test(error.networkCode)
+  ) {
+    details.networkCode = error.networkCode;
+  }
+  return details;
 }
 
 function isLocalRequest(req, clientIp) {
@@ -203,9 +221,13 @@ export function createVisitorRouter({
             event: "visitor_client_ip_not_public",
             clientIpSource: clientIp.clientIpSource,
             clientIpClass: clientIp.clientIpClass,
+            socketIpClass: normalizeClientIp(
+              req.socket?.remoteAddress,
+            ).clientIpClass,
             clientIpHeader,
             forwardedChainLength: clientIp.forwardedChainLength,
             forwardedChainClasses: clientIp.forwardedChainClasses,
+            forwardedChainValid: clientIp.forwardedChainValid,
             trustProxyHops,
           }),
         );
@@ -224,9 +246,13 @@ export function createVisitorRouter({
           ...geoDatabaseDiagnostics,
           clientIpSource: clientIp.clientIpSource,
           clientIpClass: clientIp.clientIpClass,
+          socketIpClass: normalizeClientIp(
+            req.socket?.remoteAddress,
+          ).clientIpClass,
           clientIpHeader,
           forwardedChainLength: clientIp.forwardedChainLength,
           forwardedChainClasses: clientIp.forwardedChainClasses,
+          forwardedChainValid: clientIp.forwardedChainValid,
           trustProxyHops,
           geoLookupStatus: geoLookupResult.geoLookupStatus,
         };
@@ -352,7 +378,7 @@ export async function processVisitorNotification(
             event: "visitor_notification_retry_scheduled",
             sessionHash,
             attempt: attempts,
-            errorCode: notificationErrorCode(deliveryError),
+            ...notificationErrorDetails(deliveryError),
           }),
         );
         return { status: "retrying", attempts };
@@ -366,7 +392,7 @@ export async function processVisitorNotification(
           event: "visitor_notification_failed",
           sessionHash,
           attempt: attempts,
-          errorCode: notificationErrorCode(deliveryError),
+          ...notificationErrorDetails(deliveryError),
         }),
       );
       return { status: "failed", attempts };

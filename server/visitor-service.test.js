@@ -157,6 +157,7 @@ async function postVisit(server, options = {}) {
 test("sends one first-session alert and records distinct page views", async (t) => {
   let notifications = 0;
   let visitor;
+  const logs = [];
   const server = await createTestServer({
     geoLookup(ip) {
       assert.equal(ip, "8.8.8.8");
@@ -166,6 +167,17 @@ test("sends one first-session alert and records distinct page views", async (t) 
       notifications += 1;
       visitor = details;
       return "telegram-message-id";
+    },
+    logger: {
+      info(message) {
+        logs.push(message);
+      },
+      warn(message) {
+        logs.push(message);
+      },
+      error(message) {
+        logs.push(message);
+      },
     },
   });
   t.after(server.close);
@@ -200,10 +212,28 @@ test("sends one first-session alert and records distinct page views", async (t) 
     {
       redis: server.redis,
       sendTelegram: server.sendTelegram,
+      logger: {
+        info(message) {
+          logs.push(message);
+        },
+        warn(message) {
+          logs.push(message);
+        },
+        error(message) {
+          logs.push(message);
+        },
+      },
     },
   );
   assert.equal(processed.status, "sent");
   assert.equal(notifications, 1);
+  const successLogs = logs.map((entry) => JSON.parse(entry));
+  assert.equal(
+    successLogs.filter(
+      (entry) => entry.event === "visitor_notification_sent",
+    ).length,
+    1,
+  );
   assert.deepEqual(visitor.location, {
     country: "Cambodia",
     countryCode: "KH",
@@ -217,7 +247,6 @@ test("sends one first-session alert and records distinct page views", async (t) 
   assert.equal(visitor.referrerDomain, "search.example");
   assert.equal(visitor.visitedAt, new Date(visitor.visitedAt).toISOString());
   assert.equal(JSON.stringify(visitor).includes("8.8.8.8"), false);
-  assert.equal(JSON.stringify(visitor).includes("private"), false);
   assert.ok(
     [...server.redis.sets.values()].some(
       (pages) => pages.has("home") && pages.has("projects"),
@@ -231,6 +260,18 @@ test("sends one first-session alert and records distinct page views", async (t) 
 
 test("retries explicit Telegram rate limits with backoff and stops after delivery", async (t) => {
   let sends = 0;
+  const logs = [];
+  const logger = {
+    info(message) {
+      logs.push(message);
+    },
+    warn(message) {
+      logs.push(message);
+    },
+    error(message) {
+      logs.push(message);
+    },
+  };
   const server = await createTestServer({
     async sendTelegram() {
       sends += 1;
@@ -238,6 +279,8 @@ test("retries explicit Telegram rate limits with backoff and stops after deliver
         throw Object.assign(new Error("rate limited"), {
           code: "telegram_rate_limited",
           retryable: true,
+          httpStatus: 429,
+          telegramErrorCode: 429,
         });
       }
     },
@@ -254,6 +297,7 @@ test("retries explicit Telegram rate limits with backoff and stops after deliver
   const failedAttempt = await processVisitorNotification(sessionHash, {
     redis: server.redis,
     sendTelegram: server.sendTelegram,
+    logger,
     now: () => 1_000,
   });
   assert.deepEqual(failedAttempt, { status: "retrying", attempts: 1 });
@@ -262,10 +306,15 @@ test("retries explicit Telegram rate limits with backoff and stops after deliver
     server.redis.sortedSets.get(visitorNotificationQueueKey).get(sessionHash),
     31_000,
   );
+  const retryLog = JSON.parse(logs[0]);
+  assert.equal(retryLog.event, "visitor_notification_retry_scheduled");
+  assert.equal(retryLog.httpStatus, 429);
+  assert.equal(retryLog.telegramErrorCode, 429);
 
   const retry = await processVisitorNotification(sessionHash, {
     redis: server.redis,
     sendTelegram: server.sendTelegram,
+    logger,
   });
   assert.deepEqual(retry, { status: "sent" });
   assert.equal(sends, 2);
@@ -290,6 +339,7 @@ test("does not resend an ambiguously failed Telegram notification", async (t) =>
       sends += 1;
       throw Object.assign(new Error("network outcome unknown"), {
         code: "telegram_delivery_ambiguous",
+        networkCode: "ECONNRESET",
       });
     },
     logger,
@@ -321,6 +371,12 @@ test("does not resend an ambiguously failed Telegram notification", async (t) =>
   );
   assert.equal(sends, 1);
   assert.equal(logs.join("\n").includes(sessionId), false);
+  const failureLog = JSON.parse(logs[0]);
+  assert.equal(failureLog.event, "visitor_notification_failed");
+  assert.equal(failureLog.errorCode, "telegram_delivery_ambiguous");
+  assert.equal(failureLog.networkCode, "ECONNRESET");
+  assert.equal(failureLog.sessionHash, sessionHash);
+  assert.equal(logs.join("\n").includes("network outcome unknown"), false);
 });
 
 test("keeps a delivered alert queued if its sent marker cannot be persisted", async (t) => {
@@ -541,47 +597,159 @@ test("records sanitized forwarded-chain diagnostics without returning them publi
   });
   assert.equal(visitor.location, null);
   assert.equal(visitor.diagnostics.clientIpClass, "private");
+  assert.equal(visitor.diagnostics.socketIpClass, "private");
   assert.deepEqual(visitor.diagnostics.forwardedChainClasses, [
     "public",
     "private",
   ]);
   assert.equal(body.clientIpClass, undefined);
+  assert.equal(body.socketIpClass, undefined);
+  assert.equal(body.forwardedChainValid, undefined);
   assert.equal(body.geoLookupStatus, undefined);
   assert.equal(logs.join("\n").includes("8.8.8.8"), false);
   assert.equal(logs.join("\n").includes("10.1.1.2"), false);
 });
 
-test("uses the configured trusted-hop count for a simulated two-proxy chain", async (t) => {
-  let visitor;
+test("Express selects the address by distance from the socket, not publicness", async (t) => {
+  const cases = [
+    { trustProxyHops: 1, selectedIp: null, selectedClass: "private" },
+    { trustProxyHops: 2, selectedIp: "1.1.1.1", selectedClass: "public" },
+    { trustProxyHops: 3, selectedIp: "8.8.8.8", selectedClass: "public" },
+  ];
+
+  for (const testCase of cases) {
+    let visitor;
+    let geoLookupIp;
+    const logs = [];
+    const server = await createTestServer({
+      trustProxyHops: testCase.trustProxyHops,
+      geoLookup(ip) {
+        geoLookupIp = ip;
+        return { country: "US", city: null };
+      },
+      async sendTelegram(details) {
+        visitor = details;
+      },
+      logger: {
+        info(message) {
+          logs.push(message);
+        },
+        warn(message) {
+          logs.push(message);
+        },
+        error(message) {
+          logs.push(message);
+        },
+      },
+    });
+    t.after(server.close);
+
+    const sessionId = randomUUID();
+    const response = await postVisit(server, {
+      body: { sessionId, page: "home" },
+      headers: {
+        "X-Forwarded-For": "8.8.8.8, 1.1.1.1, 10.1.1.2",
+      },
+    });
+    assert.equal(response.status, 201);
+    await processVisitorNotification(hashSessionId(sessionId), {
+      redis: server.redis,
+      sendTelegram: server.sendTelegram,
+    });
+
+    assert.equal(visitor.diagnostics.trustProxyHops, testCase.trustProxyHops);
+    assert.equal(visitor.diagnostics.clientIpClass, testCase.selectedClass);
+    assert.equal(visitor.diagnostics.socketIpClass, "private");
+    assert.deepEqual(visitor.diagnostics.forwardedChainClasses, [
+      "public",
+      "public",
+      "private",
+    ]);
+    assert.equal(geoLookupIp ?? null, testCase.selectedIp);
+    assert.equal(logs.join("\n").includes("8.8.8.8"), false);
+    assert.equal(logs.join("\n").includes("1.1.1.1"), false);
+    assert.equal(logs.join("\n").includes("10.1.1.2"), false);
+  }
+});
+
+test("a fixed two-hop path rejects a leftmost spoof but three hops would trust it", async (t) => {
+  const selectedAddresses = [];
+
+  for (const trustProxyHops of [2, 3]) {
+    const server = await createTestServer({
+      trustProxyHops,
+      geoLookup(ip) {
+        selectedAddresses.push({ trustProxyHops, ip });
+        return { country: "US", city: null };
+      },
+    });
+    t.after(server.close);
+
+    const response = await postVisit(server, {
+      body: { sessionId: randomUUID(), page: "home" },
+      headers: {
+        "X-Forwarded-For": "1.1.1.1, 8.8.8.8, 10.1.1.2",
+      },
+    });
+    assert.equal(response.status, 201);
+  }
+
+  assert.deepEqual(selectedAddresses, [
+    { trustProxyHops: 2, ip: "8.8.8.8" },
+    { trustProxyHops: 3, ip: "1.1.1.1" },
+  ]);
+});
+
+test("different ingress path lengths require different fixed hop counts", async (t) => {
+  const cases = [
+    {
+      trustProxyHops: 2,
+      chain: "1.1.1.1, 8.8.8.8, 10.1.1.2",
+      selectedIp: "8.8.8.8",
+    },
+    {
+      trustProxyHops: 2,
+      chain: "1.1.1.1, 8.8.8.8, 10.1.1.3, 10.1.1.2",
+      selectedIp: null,
+    },
+    {
+      trustProxyHops: 3,
+      chain: "1.1.1.1, 8.8.8.8, 10.1.1.3, 10.1.1.2",
+      selectedIp: "8.8.8.8",
+    },
+  ];
+
+  for (const testCase of cases) {
+    let geoLookupIp;
+    const server = await createTestServer({
+      trustProxyHops: testCase.trustProxyHops,
+      geoLookup(ip) {
+        geoLookupIp = ip;
+        return { country: "US", city: null };
+      },
+    });
+    t.after(server.close);
+
+    const response = await postVisit(server, {
+      body: { sessionId: randomUUID(), page: "home" },
+      headers: { "X-Forwarded-For": testCase.chain },
+    });
+    assert.equal(response.status, 201);
+    assert.equal(geoLookupIp ?? null, testCase.selectedIp);
+  }
+});
+
+test("missing X-Forwarded-For falls back to the socket and does not GeoIP-lookup it", async (t) => {
   const server = await createTestServer({
     trustProxyHops: 2,
-    geoLookup(ip) {
-      assert.equal(ip, "8.8.8.8");
-      return { country: "US", city: "San Antonio" };
-    },
-    async sendTelegram(details) {
-      visitor = details;
+    geoLookup() {
+      assert.fail("socket/private address must not be sent to GeoIP");
     },
   });
   t.after(server.close);
 
-  const sessionId = randomUUID();
-  const response = await postVisit(server, {
-    body: { sessionId, page: "home" },
-    headers: { "X-Forwarded-For": "8.8.8.8, 10.1.1.2" },
-  });
-  assert.equal(response.status, 201);
-  await processVisitorNotification(hashSessionId(sessionId), {
-    redis: server.redis,
-    sendTelegram: server.sendTelegram,
-  });
-
-  assert.equal(visitor.diagnostics.clientIpClass, "public");
-  assert.equal(visitor.diagnostics.trustProxyHops, 2);
-  assert.deepEqual(visitor.diagnostics.forwardedChainClasses, [
-    "public",
-    "private",
-  ]);
+  const response = await postVisit(server, { withoutForwardedFor: true });
+  assert.equal(response.status, 204);
 });
 
 test("rejects invalid pages and rate-limits abusive visit events", async (t) => {
@@ -696,6 +864,7 @@ test("uses trusted Express client IP or socket IP when forwarding is absent", ()
       clientIpSource: "x-forwarded-for",
       forwardedChainLength: 0,
       forwardedChainClasses: [],
+      forwardedChainValid: true,
     },
   );
   assert.deepEqual(
@@ -710,6 +879,7 @@ test("uses trusted Express client IP or socket IP when forwarding is absent", ()
       clientIpSource: "socket",
       forwardedChainLength: 0,
       forwardedChainClasses: [],
+      forwardedChainValid: true,
     },
   );
 });
@@ -726,8 +896,29 @@ test("reports only address classes for a forwarded chain", () => {
     clientIpSource: "x-forwarded-for",
     forwardedChainLength: 2,
     forwardedChainClasses: ["public", "private"],
+    forwardedChainValid: true,
   });
   assert.deepEqual(result.forwardedChainClasses, ["public", "private"]);
+});
+
+test("rejects malformed or oversized X-Forwarded-For chains", () => {
+  const chains = [
+    "8.8.8.8, not-an-ip",
+    "8.8.8.8,,10.0.0.1",
+    Array(9).fill("8.8.8.8").join(", "),
+  ];
+
+  for (const chain of chains) {
+    const result = getClientIpFromRequest({
+      ip: "8.8.8.8",
+      ips: ["8.8.8.8"],
+      socket: { remoteAddress: "10.0.0.1" },
+      headers: { "x-forwarded-for": chain },
+    });
+    assert.equal(result.address, null);
+    assert.equal(result.clientIpClass, "invalid");
+    assert.equal(result.forwardedChainValid, false);
+  }
 });
 
 test("validates the explicit trusted proxy hop count", () => {
@@ -816,6 +1007,14 @@ test("returns meaningful location statuses and preserves country without city", 
     region: null,
     source: "GeoIP",
   });
+
+  const blankCity = lookupApproximateLocation(
+    "8.8.8.8",
+    () => ({ country: "KH", city: "   " }),
+  );
+  assert.equal(blankCity.geoLookupStatus, "city_not_found");
+  assert.equal(blankCity.location.country, "Cambodia");
+  assert.equal(blankCity.location.city, null);
 });
 
 test("looks up real country and city data from the bundled GeoIP database", async (t) => {

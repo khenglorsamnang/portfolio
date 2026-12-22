@@ -25,6 +25,19 @@ const senders = createNotificationSenders({ env, resend });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let running = true;
 
+function safeWorkerErrorDetails(error) {
+  const code =
+    typeof error?.code === "string" &&
+    /^[a-z0-9_.-]{1,60}$/i.test(error.code)
+      ? error.code
+      : "worker_job_error";
+  const errorType =
+    typeof error?.name === "string" && /^[a-z0-9_]{1,40}$/i.test(error.name)
+      ? error.name
+      : "Error";
+  return { errorCode: code, errorType };
+}
+
 process.on("SIGTERM", () => {
   running = false;
 });
@@ -76,12 +89,12 @@ while (running) {
           redis,
           sendTelegram: senders.visitor,
         });
-      } catch {
+      } catch (error) {
         console.error(
           JSON.stringify({
             event: "visitor_worker_job_failed",
             sessionHash: String(id),
-            errorCode: "worker_job_error",
+            ...safeWorkerErrorDetails(error),
           }),
         );
       }
