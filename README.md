@@ -68,39 +68,55 @@ configured and a real submission is successfully delivered.
 
 ## Visitor analytics and privacy
 
-Visitor analytics is on by default, without a consent popup. The footer shows
-the current status, and **Privacy settings** lets visitors turn analytics off
-or enable it again. The preference is stored in the browser;
-`VISITOR_TRACKING_ENABLED=false` disables the feature globally. Development
-and localhost requests are excluded even when enabled.
+Visitor analytics is opt-in. The first-visit privacy notice asks visitors to
+allow or decline tracking, and the footer's **Privacy settings** control lets
+them change that choice later. Tracking and contact-form location lookup only
+run after explicit consent. `VISITOR_TRACKING_ENABLED=false` disables tracking
+globally. Development and localhost requests are excluded even when enabled.
 
-When enabled, the client sends only a random session ID and an allowlisted
-section name to `POST /api/track-visit`. The server records unique section
+When enabled, the client sends a random session ID, an allowlisted section
+name, and the initial `document.referrer` to `POST /api/track-visit`. The server
+keeps only an external referrer hostname; the API request's own referrer is
+ignored. It records unique section
 views in Upstash for up to 30 days and sends one Telegram alert per session;
 navigation and refreshes do not produce more alerts. Session IDs expire after
-30 minutes of inactivity. Device category, browser, timestamp, and referrer
-hostname are derived or minimized on the server. Admin or other page names are
-not accepted.
+30 minutes of inactivity. Device category and timestamp are derived on the
+server. Admin or other page names are not accepted.
 
-Country and city are estimated on the server with the local `geoip-lite`
-database. The raw IP is used transiently for lookup and hashed for rate limiting;
-the application does not store it or include it in notifications. Geolocation
-is approximate, may be unavailable, and never uses GPS or sends IP addresses
-to an external lookup service. Only country and city are used; coordinates from the local database are
-discarded. The bundled GeoLite snapshot can be outdated; refresh it from a
-MaxMind GeoLite account as part of deployment maintenance. The application
-does not transmit visitor IPs to MaxMind or another lookup service. This
-product includes GeoLite data created by MaxMind, available from maxmind.com.
+Express trusts one reverse-proxy hop (`app.set("trust proxy", 1)`) for Render.
+Render forwards public requests to the service, which is not directly reachable
+on its listening port. Express resolves `req.ip` from the trusted forwarding
+chain; the app does not read arbitrary `X-Forwarded-For` values itself.
+Addresses are normalized and only public unicast IPs are looked up. Private,
+reserved, invalid, and missing addresses are rejected. Raw IPs are used only
+transiently for lookup and hashed for rate limiting; they are not stored,
+logged, or sent to Telegram. No GPS is collected and no external geolocation
+service is called. Only country and city are retained; database coordinates
+are discarded.
+
+The `geoip-lite` package contains the local database under
+`node_modules/geoip-lite/data`; `npm ci` on Render installs these files with the
+package. The web service build runs `npm run verify:geoip` and fails if the
+database files or reader are unavailable. The bundled snapshot may be stale;
+updating it requires a MaxMind GeoLite license key and the package's official
+`updatedb` process. No MaxMind key is required for the bundled database.
+Runtime diagnostics report database availability, trusted IP source/class,
+and lookup status without exposing the address. If city data is missing but
+country is found, the notification shows the country as the approximate
+location.
 
 The contact API remains available when analytics is disabled or unavailable.
 Approximate location is added to contact email and Telegram notifications only
-when analytics is enabled and the local lookup returns a result. Local
-automated tests use stubbed providers; no live Telegram delivery is claimed
-until real credentials and a production notification have been verified.
+after explicit consent and when the local lookup returns a result. Automated
+tests include both the real bundled database and mocked failure conditions;
+they do not verify the Render production IP chain or real visitor locations.
 
 The analytics API requires the existing Upstash Redis configuration. The
 Render blueprint enables it by default in production; set
 `VISITOR_TRACKING_ENABLED=false` on the web service to turn it off.
+Required Render settings remain `NODE_ENV=production`,
+`VISITOR_TRACKING_ENABLED=true`, the Telegram credentials, and Upstash Redis
+credentials. No new secret is needed for the bundled database.
 
 ## Before publishing (nothing is invented — fill in what you want shown)
 

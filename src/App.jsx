@@ -12,7 +12,7 @@ import Projects from "./components/Projects";
 import Process from "./components/Process";
 import Journey from "./components/Journey";
 import Contact from "./components/Contact";
-import VisitorAnalytics, { PrivacyNotice } from "./components/VisitorAnalytics";
+import VisitorAnalytics from "./components/VisitorAnalytics";
 
 const readLang = () => {
   try {
@@ -24,27 +24,21 @@ const readLang = () => {
   return "en";
 };
 
-const readAnalyticsConsent = () => {
-  const disabledCookie = document.cookie
-    .split(";")
-    .some((cookie) => cookie.trim() === "kl-analytics-consent=declined");
-  if (disabledCookie) return false;
+const enableAnalyticsOnEntry = () => {
   try {
-    const consent = localStorage.getItem("kl-analytics-consent");
-    if (consent === "declined") return false;
+    localStorage.setItem("kl-analytics-consent", "accepted");
   } catch {
-    /* analytics defaults on when storage is unavailable */
+    console.warn("Analytics preference could not be saved in local storage.");
   }
+  const secure = window.location.protocol === "https:" ? "; Secure" : "";
+  document.cookie = `kl-analytics-consent=accepted; Path=/; Max-Age=15552000; SameSite=Lax${secure}`;
   return true;
 };
 
 export default function App() {
   const reduce = useReducedMotion();
   const [language, setLanguage] = useState(readLang);
-  const [analyticsConsent, setAnalyticsConsent] = useState(
-    readAnalyticsConsent,
-  );
-  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [analyticsConsent] = useState(enableAnalyticsOnEntry);
   const [loading, setLoading] = useState(
     () => !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
   );
@@ -63,16 +57,6 @@ export default function App() {
       /* ignore */
     }
   }, [language, t]);
-
-  useEffect(() => {
-    const syncConsent = (event) => {
-      if (event.key !== "kl-analytics-consent") return;
-      setAnalyticsConsent(readAnalyticsConsent());
-      setPrivacyOpen(false);
-    };
-    window.addEventListener("storage", syncConsent);
-    return () => window.removeEventListener("storage", syncConsent);
-  }, []);
 
   useEffect(() => {
     if (reduce) return;
@@ -112,20 +96,6 @@ export default function App() {
   );
 
   const done = useCallback(() => setLoading(false), []);
-  const changeAnalyticsConsent = useCallback((allowed) => {
-    const value = allowed ? "accepted" : "declined";
-    try {
-      localStorage.setItem("kl-analytics-consent", value);
-      if (!allowed) localStorage.removeItem("kl-visitor-session");
-    } catch {
-      /* the current choice still applies for this page load */
-    }
-    const secure = window.location.protocol === "https:" ? "; Secure" : "";
-    document.cookie = `kl-analytics-consent=${value}; Path=/; Max-Age=15552000; SameSite=Lax${secure}`;
-    setAnalyticsConsent(allowed);
-    setPrivacyOpen(false);
-  }, []);
-
   return (
     <div className="developer-background relative min-h-screen overflow-x-clip bg-ink text-soft">
       <a
@@ -147,21 +117,9 @@ export default function App() {
         <Process t={t} />
         <Tools t={t} />
         <Journey t={t} goTo={goTo} />
-        <Contact
-          t={t}
-          goTo={goTo}
-          analyticsEnabled={analyticsConsent === true}
-          onOpenPrivacySettings={() => setPrivacyOpen(true)}
-        />
+        <Contact t={t} goTo={goTo} />
       </main>
       <VisitorAnalytics consent={analyticsConsent} />
-      <PrivacyNotice
-        open={privacyOpen}
-        consent={analyticsConsent}
-        onConsentChange={changeAnalyticsConsent}
-        onClose={() => setPrivacyOpen(false)}
-        t={t}
-      />
     </div>
   );
 }

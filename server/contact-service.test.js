@@ -166,21 +166,32 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
   assert.equal(
     await senders.visitor({
       location: { country: "Cambodia", city: "Phnom Penh" },
+      ip: "8.8.8.8",
       page: "Projects",
       device: "Desktop",
       browser: "Chrome",
       visitedAt: "2026-12-22T00:00:00.000Z",
       referrerDomain: "search.example",
+      diagnostics: {
+        geoDatabaseAvailable: true,
+        geoDatabasePathConfigured: true,
+        geoReaderInitialized: true,
+        clientIpSource: "x-forwarded-for",
+        clientIpClass: "public",
+        geoLookupStatus: "success",
+      },
     }),
     "43",
   );
   assert.match(message, /NEW PORTFOLIO VISITOR/);
   assert.match(message, /Country: Cambodia/);
   assert.match(message, /City: Phnom Penh/);
+  assert.match(message, /Location: Phnom Penh, Cambodia/);
   assert.match(message, /Page: Projects/);
   assert.match(message, /Device: Desktop/);
   assert.match(message, /Browser: Chrome/);
   assert.match(message, /Referrer: search\.example/);
+  assert.match(message, /geoLookupStatus=success/);
   assert.equal(message.includes("8.8.8.8"), false);
 });
 

@@ -55,6 +55,12 @@ export default function VisitorAnalytics({ consent }) {
       return undefined;
     }
     activeSessionId.current = sessionId;
+    let initialReferrer = "";
+    try {
+      if (document.referrer) initialReferrer = new URL(document.referrer).origin;
+    } catch {
+      initialReferrer = "";
+    }
 
     const trackPage = (page) => {
       const currentSessionId = getSessionId();
@@ -72,7 +78,11 @@ export default function VisitorAnalytics({ consent }) {
       fetch("/api/track-visit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: currentSessionId, page }),
+        body: JSON.stringify({
+          sessionId: currentSessionId,
+          page,
+          referrer: initialReferrer,
+        }),
       }).then(async (response) => {
         if (response.status === 204) return;
         if (!response.ok) {
@@ -113,50 +123,4 @@ export default function VisitorAnalytics({ consent }) {
   }, [consent]);
 
   return null;
-}
-
-export function PrivacyNotice({
-  open,
-  consent,
-  onConsentChange,
-  onClose,
-  t,
-}) {
-  if (!open) return null;
-
-  return (
-    <aside
-      className="fixed inset-x-4 bottom-4 z-[70] mx-auto max-h-[calc(100svh-2rem)] max-w-[620px] overflow-y-auto rounded-2xl border border-emerald-400/30 bg-[#04120f]/95 p-5 text-soft shadow-[0_20px_70px_rgba(0,0,0,.55)] backdrop-blur-xl sm:inset-x-6 sm:p-6"
-      role="dialog"
-      aria-modal="false"
-      aria-labelledby="privacy-title"
-    >
-      <h2 id="privacy-title" className="font-display text-lg text-emerald-300">
-        {t.privacyTitle}
-      </h2>
-      <p className="mt-2 font-sans text-[12px] leading-relaxed text-cream/75 sm:text-[13px]">
-        {t.privacyNotice}
-      </p>
-      <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-full px-4 py-2 font-sans text-[12px] text-cream/70 transition hover:text-cream"
-        >
-          {t.close}
-        </button>
-        <button
-          type="button"
-          onClick={() => onConsentChange(!consent)}
-          className={`rounded-full px-4 py-2 font-sans text-[12px] font-semibold transition ${
-            consent
-              ? "border border-emerald-400/35 text-cream hover:border-emerald-300"
-              : "bg-emerald-400 text-ink hover:bg-emerald-300"
-          }`}
-        >
-          {consent ? t.privacyDisable : t.privacyEnable}
-        </button>
-      </div>
-    </aside>
-  );
 }

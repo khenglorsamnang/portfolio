@@ -241,14 +241,17 @@ test("contact API rate-limits requests", async (t) => {
   assert.ok(limited.headers.get("retry-after"));
 });
 
-test("contact notifications include location by default and honor opt-out", async (t) => {
+test("contact notifications require analytics consent for approximate location", async (t) => {
   let locationLookups = 0;
   let deliveredRecord;
   const server = await createTestServer({
     env: { NODE_ENV: "production", VISITOR_TRACKING_ENABLED: "true" },
     geoLookup() {
       locationLookups += 1;
-      return { country: "Cambodia", city: "Phnom Penh" };
+      return {
+        location: { country: "Cambodia", city: "Phnom Penh" },
+        geoLookupStatus: "success",
+      };
     },
     async sendTelegram(record) {
       deliveredRecord = record;
@@ -257,8 +260,15 @@ test("contact notifications include location by default and honor opt-out", asyn
   });
   t.after(server.close);
 
-  const defaultEnabled = await post(server);
-  assert.equal(defaultEnabled.status, 200);
+  const noConsent = await post(server);
+  assert.equal(noConsent.status, 200);
+  assert.equal(deliveredRecord.visitorLocation, null);
+  assert.equal(locationLookups, 0);
+
+  const consented = await post(server, {
+    headers: { Cookie: "kl-analytics-consent=accepted" },
+  });
+  assert.equal(consented.status, 200);
   assert.deepEqual(deliveredRecord.visitorLocation, {
     country: "Cambodia",
     city: "Phnom Penh",

@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
 import express from "express";
-import geoip from "geoip-lite";
 import { originAllowed } from "./contact-service.js";
+import {
+  geoDatabaseDiagnostics,
+  getClientIpFromRequest,
+  hasAnalyticsConsent,
+  isLoopbackIp,
+  lookupApproximateLocation,
+} from "./visitor-location.js";
+
+export { lookupApproximateLocation } from "./visitor-location.js";
 
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
 const RATE_WINDOW_SECONDS = 15 * 60;
@@ -20,25 +28,14 @@ const PAGE_LABELS = {
 };
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const DISABLED_COOKIE = "kl-analytics-consent=declined";
-
 function hash(value) {
   return createHash("sha256").update(value || "unknown").digest("hex");
 }
 
-function isLoopback(ip = "") {
-  return (
-    ip === "::1" ||
-    ip === "::ffff:127.0.0.1" ||
-    ip === "127.0.0.1" ||
-    ip.startsWith("127.")
-  );
-}
-
-function isLocalRequest(req) {
+function isLocalRequest(req, clientIp) {
   const host = (req.hostname || "").toLowerCase();
   return (
-    isLoopback(req.ip) ||
+    isLoopbackIp(clientIp) ||
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host === "127.0.0.1" ||
@@ -47,9 +44,7 @@ function isLocalRequest(req) {
 }
 
 function analyticsAllowed(req) {
-  return !(req.get("cookie") || "")
-    .split(";")
-    .some((cookie) => cookie.trim() === DISABLED_COOKIE);
+  return hasAnalyticsConsent(req);
 }
 
 export function validateVisitPayload(body) {
@@ -64,23 +59,12 @@ export function validateVisitPayload(body) {
   ) {
     return { error: "invalid_visit" };
   }
-  return { value: { sessionId: body.sessionId, page: body.page } };
-}
-
-export function lookupApproximateLocation(ip, lookup = geoip.lookup) {
-  if (!ip || isLoopback(ip)) return null;
-  const result = lookup(ip);
-  if (!result?.country) return null;
-
-  const country = new Intl.DisplayNames(["en"], { type: "region" }).of(
-    result.country,
-  );
+  const referrer = body.referrer ?? "";
+  if (typeof referrer !== "string" || referrer.length > 2048) {
+    return { error: "invalid_referrer" };
+  }
   return {
-    country: country && country !== result.country ? country : null,
-    city:
-      typeof result.city === "string" && result.city.trim()
-        ? result.city.trim().slice(0, 100)
-        : null,
+    value: { sessionId: body.sessionId, page: body.page, referrer },
   };
 }
 
@@ -102,32 +86,37 @@ function describeBrowser(userAgent = "") {
   return "Other";
 }
 
-function getReferrerDomain(value = "") {
+function getReferrerDomain(value = "", req, env) {
+  if (!value) return "Unavailable";
   try {
-    return value ? new URL(value).hostname.slice(0, 253) : "Direct";
-  } catch {
-    return "Unknown";
-  }
-}
+    const referrer = new URL(value);
+    if (referrer.protocol !== "http:" && referrer.protocol !== "https:") {
+      return "Unavailable";
+    }
 
-function safeLocation(ip, lookup, logger) {
-  try {
-    return lookupApproximateLocation(ip, lookup);
+    const ownHosts = new Set([
+      (req.hostname || "").toLowerCase(),
+      ...((env.CONTACT_ALLOWED_ORIGIN || "")
+        .split(",")
+        .map((origin) => {
+          try {
+            return new URL(origin.trim()).hostname.toLowerCase();
+          } catch {
+            return "";
+          }
+        })),
+    ]);
+    if (ownHosts.has(referrer.hostname)) return "Unavailable";
+    return referrer.hostname.slice(0, 253);
   } catch {
-    logger.warn(
-      JSON.stringify({
-        event: "visitor_location_lookup_failed",
-        errorCode: "geoip_lookup_error",
-      }),
-    );
-    return null;
+    return "Unavailable";
   }
 }
 
 export function createVisitorRouter({
   redis,
   sendTelegram,
-  geoLookup = geoip.lookup,
+  geoLookup,
   env = process.env,
   logger = console,
 }) {
@@ -140,7 +129,7 @@ export function createVisitorRouter({
     if (
       env.VISITOR_TRACKING_ENABLED === "false" ||
       env.NODE_ENV !== "production" ||
-      isLocalRequest(req) ||
+      isLocalRequest(req, req.ip || req.socket?.remoteAddress) ||
       !analyticsAllowed(req)
     ) {
       return res.status(204).end();
@@ -155,8 +144,9 @@ export function createVisitorRouter({
     }
 
     const { sessionId, page } = validation.value;
+    const clientIp = getClientIpFromRequest(req);
     const sessionHash = hash(sessionId);
-    const clientHash = hash(req.ip);
+    const clientHash = hash(clientIp.address || "missing");
     const sessionKey = `portfolio:visitor:session:${sessionHash}`;
     const notificationKey = `portfolio:visitor:notified:${sessionHash}`;
     const rateKey = `portfolio:visitor:rate:${clientHash}`;
@@ -184,13 +174,34 @@ export function createVisitorRouter({
       );
       if (firstVisit) {
         const userAgent = req.get("user-agent") || "";
+        const geoLookupResult = lookupApproximateLocation(
+          clientIp.address,
+          geoLookup,
+        );
+        const diagnostics = {
+          ...geoDatabaseDiagnostics,
+          clientIpSource: clientIp.clientIpSource,
+          clientIpClass: clientIp.clientIpClass,
+          geoLookupStatus: geoLookupResult.geoLookupStatus,
+        };
+        logger.info?.(
+          JSON.stringify({
+            event: "visitor_geoip_diagnostics",
+            ...diagnostics,
+          }),
+        );
         const visitor = {
-          location: safeLocation(req.ip, geoLookup, logger),
+          location: geoLookupResult.location,
           page: PAGE_LABELS[page],
           device: describeDevice(userAgent),
           browser: describeBrowser(userAgent),
           visitedAt: new Date().toISOString(),
-          referrerDomain: getReferrerDomain(req.get("referer")),
+          referrerDomain: getReferrerDomain(
+            validation.value.referrer,
+            req,
+            env,
+          ),
+          diagnostics,
         };
         try {
           await sendTelegram(visitor);
@@ -202,9 +213,13 @@ export function createVisitorRouter({
               errorCode: "telegram_delivery_failed",
             }),
           );
-          return res.status(202).json({ ok: true, notification: "FAILED" });
+          return res
+            .status(202)
+            .json({ ok: true, notification: "FAILED", ...diagnostics });
         }
-        return res.status(201).json({ ok: true, notification: "SENT" });
+        return res
+          .status(201)
+          .json({ ok: true, notification: "SENT", ...diagnostics });
       }
 
       return res.status(200).json({ ok: true, notification: "DUPLICATE" });

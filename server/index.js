@@ -9,10 +9,11 @@ import {
   createContactRouter,
   createNotificationSenders,
 } from "./contact-service.js";
+import { createVisitorRouter } from "./visitor-service.js";
 import {
-  createVisitorRouter,
+  geoDatabaseDiagnostics,
   lookupApproximateLocation,
-} from "./visitor-service.js";
+} from "./visitor-location.js";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const env = process.env;
@@ -28,6 +29,8 @@ const senders = createNotificationSenders({ env, resend });
 const app = express();
 
 app.disable("x-powered-by");
+// Render routes public traffic through one load-balancer hop and does not expose
+// the service port directly; Express then resolves req.ip from trusted XFF data.
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "12kb", strict: true }));
 app.use(
@@ -90,6 +93,18 @@ if (!redis) {
 const port = Number(env.PORT) || 3000;
 const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Portfolio server listening on ${port}`);
+  console.info(
+    JSON.stringify({
+      event: "geo_database_runtime_status",
+      ...geoDatabaseDiagnostics,
+    }),
+  );
+  if (
+    !geoDatabaseDiagnostics.geoDatabaseAvailable ||
+    !geoDatabaseDiagnostics.geoReaderInitialized
+  ) {
+    console.error("GeoIP database is unavailable or not initialized.");
+  }
 });
 
 function shutdown() {

@@ -7,6 +7,12 @@ import {
   createVisitorRouter,
   lookupApproximateLocation,
 } from "./visitor-service.js";
+import {
+  getClientIpFromRequest,
+  getGeoDatabaseDiagnostics,
+  geoDatabaseDiagnostics,
+  normalizeClientIp,
+} from "./visitor-location.js";
 
 class MemoryRedis {
   values = new Map();
@@ -48,14 +54,14 @@ async function createTestServer(options = {}) {
     createVisitorRouter({
       redis,
       sendTelegram: options.sendTelegram || (async () => "message-id"),
-      geoLookup: options.geoLookup || (() => null),
+      geoLookup: options.geoLookup,
       env: {
         NODE_ENV: "production",
         VISITOR_TRACKING_ENABLED: "true",
         CONTACT_ALLOWED_ORIGIN: "http://portfolio.example",
         ...options.env,
       },
-      logger: options.logger || { warn() {}, error() {} },
+      logger: options.logger || { info() {}, warn() {}, error() {} },
     }),
   );
   const server = app.listen(0, "127.0.0.1");
@@ -83,6 +89,7 @@ async function postVisit(server, options = {}) {
     ...options.headers,
   };
   if (options.withoutConsentCookie) delete headers.Cookie;
+  if (options.withoutForwardedFor) delete headers["X-Forwarded-For"];
   return fetch(server.url, {
     method: "POST",
     headers,
@@ -118,6 +125,7 @@ test("sends one first-session alert and records distinct page views", async (t) 
       browser: "Fake",
       visitedAt: "not-a-server-time",
       ip: "203.0.113.1",
+      referrer: "https://search.example/results?query=private",
     },
   });
   const nextPage = await postVisit(server, {
@@ -150,19 +158,30 @@ test("sends one first-session alert and records distinct page views", async (t) 
 });
 
 test("missing and failed geolocation do not prevent visitor notification", async (t) => {
-  for (const geoLookup of [() => null, () => { throw new Error("lookup failed"); }]) {
+  const cases = [
+    { geoLookup: () => null, status: "not_found" },
+    {
+      geoLookup: () => {
+        throw new Error("lookup failed");
+      },
+      status: "database_unavailable",
+    },
+  ];
+  for (const testCase of cases) {
     let notified = false;
-    const warnings = [];
+    const logs = [];
     const server = await createTestServer({
-      geoLookup,
+      geoLookup: testCase.geoLookup,
       async sendTelegram(visitor) {
         notified = true;
         assert.equal(visitor.location, null);
+        assert.equal(visitor.diagnostics.geoLookupStatus, testCase.status);
       },
       logger: {
-        warn(message) {
-          warnings.push(message);
+        info(message) {
+          logs.push(message);
         },
+        warn() {},
         error() {},
       },
     });
@@ -171,15 +190,17 @@ test("missing and failed geolocation do not prevent visitor notification", async
     const response = await postVisit(server);
     assert.equal(response.status, 201);
     assert.equal(notified, true);
-    assert.equal(warnings.length, geoLookup.toString().includes("throw") ? 1 : 0);
+    assert.ok(logs.some((message) => message.includes(testCase.status)));
+    assert.equal(logs.join("\n").includes("8.8.8.8"), false);
   }
 });
 
-test("tracks by default but respects opt-out, environment and localhost", async (t) => {
+test("requires consent and excludes disabled, development and localhost visits", async (t) => {
   let notifications = 0;
   const cases = [
     { env: { NODE_ENV: "development", VISITOR_TRACKING_ENABLED: "true" } },
     { env: { NODE_ENV: "production", VISITOR_TRACKING_ENABLED: "false" } },
+    { withoutConsentCookie: true },
     { headers: { Cookie: "kl-analytics-consent=declined" } },
     {
       headers: {
@@ -199,13 +220,14 @@ test("tracks by default but respects opt-out, environment and localhost", async 
     t.after(server.close);
     const response = await postVisit(server, {
       headers: testCase.headers,
+      withoutConsentCookie: testCase.withoutConsentCookie,
     });
     assert.equal(response.status, 204);
   }
   assert.equal(notifications, 0);
 });
 
-test("tracks a production visit without requiring an analytics cookie", async (t) => {
+test("does not track a production visit without explicit consent", async (t) => {
   let notifications = 0;
   const server = await createTestServer({
     async sendTelegram() {
@@ -215,8 +237,8 @@ test("tracks a production visit without requiring an analytics cookie", async (t
   t.after(server.close);
 
   const response = await postVisit(server, { withoutConsentCookie: true });
-  assert.equal(response.status, 201);
-  assert.equal(notifications, 1);
+  assert.equal(response.status, 204);
+  assert.equal(notifications, 0);
 });
 
 test("classifies common mobile and tablet user agents", async (t) => {
@@ -283,6 +305,180 @@ test("rejects invalid pages and rate-limits abusive visit events", async (t) => 
   assert.ok(limited.headers.get("retry-after"));
 });
 
+test("GeoIP database is present and the reader initializes", () => {
+  assert.equal(geoDatabaseDiagnostics.geoDatabasePathConfigured, true);
+  assert.equal(geoDatabaseDiagnostics.geoDatabaseAvailable, true);
+  assert.equal(geoDatabaseDiagnostics.geoReaderInitialized, true);
+});
+
+test("reports a missing GeoIP database without treating it as not found", () => {
+  const status = getGeoDatabaseDiagnostics({
+    dataDirectory: "C:\\missing-geoip-data",
+    fileExists: () => false,
+    fileStat: () => ({ size: 0 }),
+    lookup: () => {
+      throw new Error("reader not initialized");
+    },
+  });
+  assert.deepEqual(status, {
+    geoDatabaseAvailable: false,
+    geoDatabasePathConfigured: true,
+    geoReaderInitialized: false,
+  });
+  assert.equal(
+    lookupApproximateLocation("8.8.8.8", () => null, status).geoLookupStatus,
+    "database_unavailable",
+  );
+});
+
+test("normalizes IPv4, IPv6 and IPv4-mapped IPv6 before classifying", () => {
+  assert.deepEqual(normalizeClientIp("8.8.8.8"), {
+    address: "8.8.8.8",
+    clientIpClass: "public",
+  });
+  assert.deepEqual(normalizeClientIp("2001:4860:4860::8888"), {
+    address: "2001:4860:4860::8888",
+    clientIpClass: "public",
+  });
+  assert.deepEqual(normalizeClientIp("::ffff:8.8.8.8"), {
+    address: "8.8.8.8",
+    clientIpClass: "public",
+  });
+  assert.deepEqual(normalizeClientIp("::ffff:192.168.1.4"), {
+    address: "192.168.1.4",
+    clientIpClass: "private",
+  });
+  assert.equal(normalizeClientIp("not-an-ip").clientIpClass, "invalid");
+  assert.equal(normalizeClientIp("").clientIpClass, "missing");
+  for (const ip of [
+    "10.0.0.1",
+    "127.0.0.1",
+    "169.254.1.1",
+    "100.64.0.1",
+    "192.0.2.1",
+    "224.0.0.1",
+    "fc00::1",
+    "fe80::1",
+    "2001:db8::1",
+  ]) {
+    assert.equal(normalizeClientIp(ip).clientIpClass, "private", ip);
+  }
+});
+
+test("uses trusted Express client IP or socket IP when forwarding is absent", () => {
+  assert.deepEqual(
+    getClientIpFromRequest({
+      ips: ["207.97.227.239"],
+      ip: "207.97.227.239",
+      socket: { remoteAddress: "10.0.0.1" },
+    }),
+    {
+      address: "207.97.227.239",
+      clientIpClass: "public",
+      clientIpSource: "x-forwarded-for",
+    },
+  );
+  assert.deepEqual(
+    getClientIpFromRequest({
+      ips: [],
+      ip: "",
+      socket: { remoteAddress: "::ffff:10.0.0.1" },
+    }),
+    {
+      address: "10.0.0.1",
+      clientIpClass: "private",
+      clientIpSource: "socket",
+    },
+  );
+});
+
+test("looks up real country and city data from the bundled GeoIP database", async (t) => {
+  let visitor;
+  const logs = [];
+  const server = await createTestServer({
+    async sendTelegram(details) {
+      visitor = details;
+    },
+    logger: {
+      info(message) {
+        logs.push(message);
+      },
+      warn() {},
+      error() {},
+    },
+  });
+  t.after(server.close);
+
+  const response = await postVisit(server, {
+    body: {
+      sessionId: randomUUID(),
+      page: "home",
+      referrer: "https://search.example/results?query=private",
+    },
+    headers: { "X-Forwarded-For": "207.97.227.239" },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 201);
+  assert.deepEqual(visitor.location, {
+    country: "United States",
+    city: "San Antonio",
+  });
+  assert.equal(visitor.referrerDomain, "search.example");
+  assert.equal(body.clientIpSource, "x-forwarded-for");
+  assert.equal(body.clientIpClass, "public");
+  assert.equal(body.geoLookupStatus, "success");
+  assert.equal(JSON.stringify(visitor).includes("207.97.227.239"), false);
+  assert.equal(JSON.stringify(body).includes("207.97.227.239"), false);
+  assert.equal(logs.join("\n").includes("207.97.227.239"), false);
+});
+
+test("uses country when the local database has no city record", () => {
+  const result = lookupApproximateLocation("8.8.8.8");
+  assert.equal(result.geoLookupStatus, "success");
+  assert.deepEqual(result.location, {
+    country: "United States",
+    city: null,
+  });
+});
+
+test("does not look up private or invalid IP addresses", () => {
+  let lookupCalls = 0;
+  const lookup = () => {
+    lookupCalls += 1;
+    return { country: "US", city: "San Antonio" };
+  };
+  assert.deepEqual(lookupApproximateLocation("10.0.0.1", lookup), {
+    location: null,
+    geoLookupStatus: "invalid_ip",
+  });
+  assert.deepEqual(lookupApproximateLocation("not-an-ip", lookup), {
+    location: null,
+    geoLookupStatus: "invalid_ip",
+  });
+  assert.equal(lookupCalls, 0);
+});
+
+test("ignores the API request referrer when it points back to the portfolio", async (t) => {
+  let visitor;
+  const server = await createTestServer({
+    async sendTelegram(details) {
+      visitor = details;
+    },
+  });
+  t.after(server.close);
+
+  const response = await postVisit(server, {
+    body: {
+      sessionId: randomUUID(),
+      page: "about",
+      referrer: "https://portfolio.example/projects",
+    },
+  });
+  assert.equal(response.status, 201);
+  assert.equal(visitor.referrerDomain, "Unavailable");
+});
+
 test("approximate location returns only country and city, never coordinates", () => {
   assert.deepEqual(
     lookupApproximateLocation("8.8.8.8", () => ({
@@ -290,9 +486,15 @@ test("approximate location returns only country and city, never coordinates", ()
       city: " Phnom Penh ",
       ll: [11.56, 104.92],
     })),
-    { country: "Cambodia", city: "Phnom Penh" },
+    {
+      location: { country: "Cambodia", city: "Phnom Penh" },
+      geoLookupStatus: "success",
+    },
   );
-  assert.equal(lookupApproximateLocation("127.0.0.1", () => {
+  assert.deepEqual(lookupApproximateLocation("127.0.0.1", () => {
     throw new Error("loopback should not be looked up");
-  }), null);
+  }), {
+    location: null,
+    geoLookupStatus: "invalid_ip",
+  });
 });

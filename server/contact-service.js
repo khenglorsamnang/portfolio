@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
+import {
+  getClientIpFromRequest,
+  hasAnalyticsConsent,
+} from "./visitor-location.js";
 
 const RECORD_PREFIX = "portfolio:contact:record:";
 const LOCK_PREFIX = "portfolio:contact:lock:";
@@ -230,20 +234,20 @@ export function createNotificationSenders({
       const place = [visitor.location?.city, visitor.location?.country]
         .filter(Boolean)
         .join(", ");
+      const diagnostics = visitor.diagnostics || {};
       const text = [
         "NEW PORTFOLIO VISITOR",
         "",
         `Country: ${visitor.location?.country || "Unavailable"}`,
         `City: ${visitor.location?.city || "Unavailable"}`,
+        `Location: ${place || "Unavailable"} (approximate IP-based location)`,
         `Page: ${visitor.page}`,
         `Device: ${visitor.device}`,
         `Browser: ${visitor.browser}`,
         `Time: ${visitor.visitedAt}`,
         `Referrer: ${visitor.referrerDomain}`,
         "",
-        place
-          ? "Location: Approximate IP-based location."
-          : "Location: Unavailable; no precise location was collected.",
+        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, path=${diagnostics.geoDatabasePathConfigured ? "configured" : "missing"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
       ].join("\n");
       return sendTelegramText(text);
     },
@@ -442,22 +446,34 @@ export function createContactRouter({
         });
       }
       const payload = validation.value;
-      const analyticsAllowed = !(req.get("cookie") || "")
-        .split(";")
-        .some((cookie) => cookie.trim() === "kl-analytics-consent=declined");
+      const analyticsAllowed = hasAnalyticsConsent(req);
       let visitorLocation = null;
       if (
         analyticsAllowed &&
         env.NODE_ENV === "production" &&
         env.VISITOR_TRACKING_ENABLED !== "false"
       ) {
+        const clientIp = getClientIpFromRequest(req);
+        let lookupResult = {
+          location: null,
+          geoLookupStatus: "database_unavailable",
+        };
         try {
-          visitorLocation = geoLookup(req.ip);
+          lookupResult = geoLookup(clientIp.address);
         } catch {
+          lookupResult = {
+            location: null,
+            geoLookupStatus: "database_unavailable",
+          };
+        }
+        visitorLocation = lookupResult?.location || null;
+        if (lookupResult?.geoLookupStatus !== "success") {
           logger.warn(
             JSON.stringify({
               event: "contact_location_lookup_failed",
-              errorCode: "geoip_lookup_error",
+              clientIpSource: clientIp.clientIpSource,
+              clientIpClass: clientIp.clientIpClass,
+              geoLookupStatus: lookupResult.geoLookupStatus,
             }),
           );
         }
