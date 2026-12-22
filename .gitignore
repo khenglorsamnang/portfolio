@@ -1,0 +1,16 @@
+node_modules
+dist
+.env
+.DS_Store
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and build
+node_modules/
+dist/
+
+# Logs
+*.log

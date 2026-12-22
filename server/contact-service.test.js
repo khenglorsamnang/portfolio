@@ -1,0 +1,307 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import {
+  createNotificationSenders,
+  escapeHtml,
+  processContactDelivery,
+  validateContactPayload,
+} from "./contact-service.js";
+
+class MemoryRedis {
+  values = new Map();
+  sorted = new Map();
+
+  async get(key) {
+    const value = this.values.get(key);
+    if (typeof value !== "string") return value ?? null;
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+
+  async set(key, value, options = {}) {
+    if (options.nx && this.values.has(key)) return null;
+    this.values.set(key, value);
+    return "OK";
+  }
+
+  async zadd(key, { score, member }) {
+    const entries = this.sorted.get(key) || new Map();
+    entries.set(member, score);
+    this.sorted.set(key, entries);
+    return 1;
+  }
+
+  async zrem(key, member) {
+    this.sorted.get(key)?.delete(member);
+    return 1;
+  }
+
+  async eval(script, keys, args) {
+    if (script.includes("INCR")) return 1;
+    const lock = this.values.get(keys[0]);
+    if (lock === args[0]) {
+      this.values.delete(keys[0]);
+      return 1;
+    }
+    return 0;
+  }
+}
+
+const samplePayload = {
+  name: "Alex Example",
+  email: "alex@example.com",
+  message: "Hello, I am interested in your work.",
+};
+
+function makeRecord(overrides = {}) {
+  return {
+    id: randomUUID(),
+    payload: samplePayload,
+    payloadHash: "payload-hash",
+    createdAt: new Date("2026-12-22T00:00:00.000Z").toISOString(),
+    delivery: {
+      email: { status: "PENDING", attempts: 0, providerId: null },
+      telegram: { status: "PENDING", attempts: 0, providerId: null },
+    },
+    ...overrides,
+  };
+}
+
+test("validates and trims contact fields on the server", () => {
+  assert.deepEqual(validateContactPayload(samplePayload).value, samplePayload);
+  assert.equal(validateContactPayload({ ...samplePayload, name: "  " }).error, "invalid_name");
+  assert.equal(validateContactPayload({ ...samplePayload, email: "not-an-email" }).error, "invalid_email");
+  assert.equal(validateContactPayload({ ...samplePayload, message: " " }).error, "invalid_message");
+  assert.equal(
+    validateContactPayload({ ...samplePayload, message: "x".repeat(3501) }).error,
+    "invalid_message",
+  );
+});
+
+test("escapes untrusted email HTML", () => {
+  assert.equal(escapeHtml(`<script a="b">&'`), "&lt;script a=&quot;b&quot;&gt;&amp;&#39;");
+});
+
+test("email sender includes reply-to and escaped HTML and requires provider confirmation", async () => {
+  let sent;
+  const senders = createNotificationSenders({
+    env: {
+      RESEND_API_KEY: "test-key",
+      RESEND_FROM_EMAIL: "Portfolio <verified@example.com>",
+      CONTACT_TO_EMAIL: "owner@example.com",
+    },
+    resend: {
+      emails: {
+        async send(message, options) {
+          sent = { message, options };
+          return { data: { id: "email-provider-id" } };
+        },
+      },
+    },
+  });
+  const record = makeRecord({
+    payload: { ...samplePayload, name: "<Visitor>" },
+    visitorLocation: { country: "Cambodia", city: "Phnom Penh" },
+  });
+
+  assert.equal(await senders.email(record), "email-provider-id");
+  assert.equal(sent.message.replyTo, samplePayload.email);
+  assert.equal(sent.message.to, "owner@example.com");
+  assert.match(sent.message.html, /&lt;Visitor&gt;/);
+  assert.match(sent.message.html, /Phnom Penh, Cambodia/);
+  assert.match(sent.message.text, /Phnom Penh, Cambodia/);
+  assert.equal(sent.options.idempotencyKey, `${record.id}:email`);
+});
+
+test("Telegram sender validates the official API response", async () => {
+  let request;
+  const senders = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async (url, options) => {
+      request = { url, body: JSON.parse(options.body) };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, result: { message_id: 42 } };
+        },
+      };
+    },
+  });
+  const record = makeRecord({
+    visitorLocation: { country: "Cambodia", city: "Phnom Penh" },
+  });
+
+  assert.equal(await senders.telegram(record), "42");
+  assert.equal(
+    request.url,
+    "https://api.telegram.org/bottest-token/sendMessage",
+  );
+  assert.match(request.body.text, /NEW PORTFOLIO MESSAGE/);
+  assert.match(request.body.text, /Portfolio Contact Form/);
+  assert.match(request.body.text, /Phnom Penh, Cambodia/);
+  assert.equal(request.body.text.includes("8.8.8.8"), false);
+});
+
+test("visitor Telegram sender includes approximate metadata but no IP", async () => {
+  let message;
+  const senders = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async (_url, options) => {
+      message = JSON.parse(options.body).text;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, result: { message_id: 43 } };
+        },
+      };
+    },
+  });
+
+  assert.equal(
+    await senders.visitor({
+      location: { country: "Cambodia", city: "Phnom Penh" },
+      page: "Projects",
+      device: "Desktop",
+      browser: "Chrome",
+      visitedAt: "2026-12-22T00:00:00.000Z",
+      referrerDomain: "search.example",
+    }),
+    "43",
+  );
+  assert.match(message, /NEW PORTFOLIO VISITOR/);
+  assert.match(message, /Country: Cambodia/);
+  assert.match(message, /City: Phnom Penh/);
+  assert.match(message, /Page: Projects/);
+  assert.match(message, /Device: Desktop/);
+  assert.match(message, /Browser: Chrome/);
+  assert.match(message, /Referrer: search\.example/);
+  assert.equal(message.includes("8.8.8.8"), false);
+});
+
+test("Telegram network errors are not automatically retried because acceptance is ambiguous", async () => {
+  const senders = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async () => {
+      throw new Error("network timeout");
+    },
+  });
+  await assert.rejects(
+    senders.telegram(makeRecord()),
+    (error) =>
+      error.code === "telegram_network_error" && error.retryable === false,
+  );
+});
+
+test("both notification channels are attempted concurrently and partial success is retained", async () => {
+  const redis = new MemoryRedis();
+  const record = makeRecord();
+  await redis.set(`portfolio:contact:record:${record.id}`, JSON.stringify(record));
+  let started = 0;
+  let release;
+  const bothStarted = new Promise((resolve) => {
+    release = resolve;
+  });
+  const sendEmail = async () => {
+    started += 1;
+    if (started === 2) release();
+    await bothStarted;
+    throw new Error("provider unavailable");
+  };
+  const sendTelegram = async () => {
+    started += 1;
+    if (started === 2) release();
+    await bothStarted;
+    return "42";
+  };
+
+  const result = await processContactDelivery(record.id, {
+    redis,
+    sendEmail,
+    sendTelegram,
+    logger: { error() {} },
+  });
+
+  assert.equal(started, 2);
+  assert.equal(result.delivery.email.status, "PENDING");
+  assert.equal(result.delivery.telegram.status, "SUCCESS");
+  assert.equal(result.delivery.telegram.providerId, "42");
+});
+
+test("successful channels are not sent again when retrying a partial delivery", async () => {
+  const redis = new MemoryRedis();
+  const record = makeRecord({
+    delivery: {
+      email: { status: "SUCCESS", attempts: 1, providerId: "already-sent" },
+      telegram: { status: "PENDING", attempts: 0, providerId: null },
+    },
+  });
+  await redis.set(`portfolio:contact:record:${record.id}`, JSON.stringify(record));
+  let emailCalls = 0;
+  let telegramCalls = 0;
+
+  const result = await processContactDelivery(record.id, {
+    redis,
+    async sendEmail() {
+      emailCalls += 1;
+    },
+    async sendTelegram() {
+      telegramCalls += 1;
+      return "43";
+    },
+    logger: { error() {} },
+  });
+
+  assert.equal(emailCalls, 0);
+  assert.equal(telegramCalls, 1);
+  assert.equal(result.delivery.email.providerId, "already-sent");
+  assert.equal(result.delivery.telegram.status, "SUCCESS");
+});
+
+test("provider configuration and unconfirmed provider responses are never reported as success", async () => {
+  const missing = createNotificationSenders({ env: {} });
+  await assert.rejects(
+    missing.email(makeRecord()),
+    (error) => error.code === "email_not_configured",
+  );
+
+  const noConfirmation = createNotificationSenders({
+    env: {
+      RESEND_API_KEY: "test-key",
+      RESEND_FROM_EMAIL: "verified@example.com",
+    },
+    resend: { emails: { async send() { return { data: null, error: null }; } } },
+  });
+  await assert.rejects(
+    noConfirmation.email(makeRecord()),
+    (error) => error.code === "resend_unconfirmed",
+  );
+});
+
+test("Resend transient API errors are marked retryable", async () => {
+  const senders = createNotificationSenders({
+    env: {
+      RESEND_API_KEY: "test-key",
+      RESEND_FROM_EMAIL: "verified@example.com",
+    },
+    resend: {
+      emails: {
+        async send() {
+          return {
+            data: null,
+            error: { name: "internal_server_error", message: "provider error" },
+          };
+        },
+      },
+    },
+  });
+  await assert.rejects(
+    senders.email(makeRecord()),
+    (error) => error.code === "resend_rejected" && error.retryable,
+  );
+});
