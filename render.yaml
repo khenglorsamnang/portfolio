@@ -6,7 +6,7 @@ services:
     healthCheckPath: /healthz
     buildCommand: npm ci --include=dev && npm run verify:geoip && npm run build
     startCommand: npm start
-    envVars: &contact-env
+    envVars:
       - key: NODE_VERSION
         value: 24.0.0
       - key: NODE_ENV
@@ -31,11 +31,3 @@ services:
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
         sync: false
-
-  - type: worker
-    name: kheng-lorsamnang-contact-worker
-    runtime: node
-    plan: starter
-    buildCommand: npm ci --include=dev
-    startCommand: npm run worker
-    envVars: *contact-env

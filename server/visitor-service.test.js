@@ -258,6 +258,50 @@ test("sends one first-session alert and records distinct page views", async (t) 
   );
 });
 
+test("concurrent notification processors send only one visitor alert", async (t) => {
+  let release;
+  const releaseDelivery = new Promise((resolve) => {
+    release = resolve;
+  });
+  let deliveryStarted;
+  const started = new Promise((resolve) => {
+    deliveryStarted = resolve;
+  });
+  let sends = 0;
+  const server = await createTestServer({
+    async sendTelegram() {
+      sends += 1;
+      deliveryStarted();
+      await releaseDelivery;
+      return "message-id";
+    },
+  });
+  t.after(server.close);
+
+  const sessionId = randomUUID();
+  const sessionHash = hashSessionId(sessionId);
+  const queued = await postVisit(server, {
+    body: { sessionId, page: "home" },
+  });
+  assert.equal(queued.status, 201);
+
+  const first = processVisitorNotification(sessionHash, {
+    redis: server.redis,
+    sendTelegram: server.sendTelegram,
+  });
+  await started;
+  const second = await processVisitorNotification(sessionHash, {
+    redis: server.redis,
+    sendTelegram: server.sendTelegram,
+  });
+  assert.deepEqual(second, { status: "locked" });
+  assert.equal(sends, 1);
+
+  release();
+  assert.deepEqual(await first, { status: "sent" });
+  assert.equal(sends, 1);
+});
+
 test("retries explicit Telegram rate limits with backoff and stops after delivery", async (t) => {
   let sends = 0;
   const logs = [];

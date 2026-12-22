@@ -1,9 +1,5 @@
-import "dotenv/config";
-import { Redis } from "@upstash/redis";
-import { Resend } from "resend";
 import {
   contactQueueKey,
-  createNotificationSenders,
   processContactDelivery,
 } from "./contact-service.js";
 import {
@@ -11,19 +7,9 @@ import {
   visitorNotificationQueueKey,
 } from "./visitor-service.js";
 
-const env = process.env;
-if (!env.UPSTASH_REDIS_REST_URL || !env.UPSTASH_REDIS_REST_TOKEN) {
-  throw new Error("Upstash Redis environment variables are required by the worker.");
-}
-
-const redis = new Redis({
-  url: env.UPSTASH_REDIS_REST_URL,
-  token: env.UPSTASH_REDIS_REST_TOKEN,
-});
-const resend = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
-const senders = createNotificationSenders({ env, resend });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let running = true;
+const workersByRedis = new WeakMap();
+const DEFAULT_POLL_INTERVAL_MS = 5000;
+const MAX_QUEUE_BATCH_SIZE = 10;
 
 function safeWorkerErrorDetails(error) {
   const code =
@@ -38,42 +24,54 @@ function safeWorkerErrorDetails(error) {
   return { errorCode: code, errorType };
 }
 
-process.on("SIGTERM", () => {
-  running = false;
-});
-process.on("SIGINT", () => {
-  running = false;
-});
+export function createNotificationWorker({
+  redis,
+  sendEmail,
+  sendTelegram,
+  sendVisitorTelegram,
+  logger = console,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  processContact = processContactDelivery,
+  processVisitor = processVisitorNotification,
+  now = Date.now,
+}) {
+  if (!redis || typeof redis !== "object") {
+    throw new TypeError("A Redis client is required for notification processing.");
+  }
+  const existing = workersByRedis.get(redis);
+  if (existing) return existing;
 
-while (running) {
-  try {
-    const [contactDue, visitorDue] = await Promise.all([
-      redis.zrange(contactQueueKey, 0, Date.now(), {
-        byScore: true,
-        offset: 0,
-        count: 10,
-      }),
-      redis.zrange(visitorNotificationQueueKey, 0, Date.now(), {
-        byScore: true,
-        offset: 0,
-        count: 10,
-      }),
-    ]);
-    if (!contactDue.length && !visitorDue.length) {
-      await sleep(5000);
-      continue;
-    }
+  let started = false;
+  let stopping = false;
+  let loopPromise = null;
+  let wakeWait = null;
 
-    for (const id of contactDue) {
-      if (!running) break;
+  function waitForNextPoll() {
+    return new Promise((resolve) => {
+      let timer;
+      const finish = () => {
+        if (wakeWait !== finish) return;
+        clearTimeout(timer);
+        wakeWait = null;
+        resolve();
+      };
+      timer = setTimeout(finish, pollIntervalMs);
+      wakeWait = finish;
+    });
+  }
+
+  async function processContactJobs(ids) {
+    for (const id of ids) {
+      if (stopping) break;
       try {
-        await processContactDelivery(String(id), {
+        await processContact(String(id), {
           redis,
-          sendEmail: senders.email,
-          sendTelegram: senders.telegram,
+          sendEmail,
+          sendTelegram,
+          logger,
         });
       } catch {
-        console.error(
+        logger.error(
           JSON.stringify({
             event: "contact_worker_job_failed",
             requestId: String(id),
@@ -82,15 +80,19 @@ while (running) {
         );
       }
     }
-    for (const id of visitorDue) {
-      if (!running) break;
+  }
+
+  async function processVisitorJobs(ids) {
+    for (const id of ids) {
+      if (stopping) break;
       try {
-        await processVisitorNotification(String(id), {
+        await processVisitor(String(id), {
           redis,
-          sendTelegram: senders.visitor,
+          sendTelegram: sendVisitorTelegram,
+          logger,
         });
       } catch (error) {
-        console.error(
+        logger.error(
           JSON.stringify({
             event: "visitor_worker_job_failed",
             sessionHash: String(id),
@@ -99,13 +101,64 @@ while (running) {
         );
       }
     }
-  } catch {
-    console.error(
-      JSON.stringify({
-        event: "notification_worker_poll_failed",
-        errorCode: "queue_unavailable",
-      }),
-    );
-    await sleep(5000);
   }
+
+  async function run() {
+    while (!stopping) {
+      try {
+        const queues = await Promise.allSettled([
+          redis.zrange(contactQueueKey, 0, now(), {
+            byScore: true,
+            offset: 0,
+            count: MAX_QUEUE_BATCH_SIZE,
+          }),
+          redis.zrange(visitorNotificationQueueKey, 0, now(), {
+            byScore: true,
+            offset: 0,
+            count: MAX_QUEUE_BATCH_SIZE,
+          }),
+        ]);
+        const failedQueue = queues.find(
+          (result) => result.status === "rejected",
+        );
+        if (failedQueue) throw failedQueue.reason;
+        const contactDue = queues[0].value;
+        const visitorDue = queues[1].value;
+        if (stopping) break;
+
+        await processContactJobs(contactDue);
+        await processVisitorJobs(visitorDue);
+        if (!stopping) {
+          await waitForNextPoll();
+        }
+      } catch {
+        logger.error(
+          JSON.stringify({
+            event: "notification_worker_poll_failed",
+            errorCode: "queue_unavailable",
+          }),
+        );
+        if (!stopping) await waitForNextPoll();
+      }
+    }
+  }
+
+  const worker = {
+    start() {
+      if (started || stopping) return false;
+      started = true;
+      loopPromise = run().finally(() => {
+        loopPromise = null;
+      });
+      return true;
+    },
+    async stop() {
+      stopping = true;
+      wakeWait?.();
+      await loopPromise;
+    },
+  };
+
+  workersByRedis.set(redis, worker);
+  return worker;
 }

@@ -17,7 +17,7 @@ The development server runs the Vite app and `/api/contact` together at
 - `src/App.jsx` — app shell: language state (saved in localStorage), Lenis smooth scroll, loader, section order
 - `src/data/content.js` — **all text (EN + KM), skills, tools, projects, gallery and social links**
 - `src/components/` — `Header`, `Hero`, `About`, `Skills` (+ `Tools`), `Projects` (+ gallery, lightbox), `Process`, `Journey`, `Contact`, and shared `ui.jsx` (Loader, Cursor, Magnetic, RevealText, Reveal, CircuitTrace, Button)
-- `server/` — Node contact and visitor APIs, email/Telegram delivery, and retry worker
+- `server/` — Node contact and visitor APIs, email/Telegram delivery, and the in-process retry worker
 - `public/` — `profile.webp` (transparent portrait), `work/*.webp` (project screenshots), `resume.pdf`
 
 ## Contact notifications
@@ -43,9 +43,8 @@ alerts when Telegram may already have accepted the message).
 3. Create a Telegram bot, start a chat with it, then set
    `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
 4. Create an Upstash Redis database and set its REST URL and token.
-5. In one terminal run `npm run worker` to process persistent retries.
-6. In another terminal run `npm run dev`. The site and contact endpoint are
-   available together at `http://localhost:3000`.
+5. Run `npm run dev`. The site, contact endpoint, and notification processor
+   start together at `http://localhost:3000`.
 
 The fixed recipient defaults to `khenglorsamnang.nu@gmail.com` and can be
 overridden only by the server's `CONTACT_TO_EMAIL` environment variable; it is
@@ -55,11 +54,12 @@ must use the same origin as the API.
 
 ### Render deployment
 
-`render.yaml` defines a web service (built Vite app and contact API) plus a
-background notification worker. Connect the repository to Render and provide
-the environment variables from `.env.example` to both services. `NODE_ENV` is
-set to `production`; `CONTACT_TO_EMAIL` is prefilled with the fixed inbox. Set
-`CONTACT_ALLOWED_ORIGIN` only if you need to allow a separate frontend origin.
+`render.yaml` defines one web service for the built Vite app, contact API, and
+in-process notification processor. Connect the repository to Render and
+provide the environment variables from `.env.example` to that service.
+`NODE_ENV` is set to `production`; `CONTACT_TO_EMAIL` is prefilled with the
+fixed inbox. Set `CONTACT_ALLOWED_ORIGIN` only if you need to allow a separate
+frontend origin.
 
 No real provider credentials are included. Email and Telegram delivery are
 not verified until valid Resend, Telegram, and Upstash credentials are
@@ -80,18 +80,17 @@ project.
 
 The server validates page IDs and consent, rate-limits tracking requests,
 derives device and browser labels from the user agent, and queues at most one
-visitor alert per session. Telegram delivery runs in the background worker, so
-it does not delay the tracking response or page navigation. Explicitly
-retryable Telegram rate-limit errors are retried with exponential backoff (up
-to eight attempts). Worker logs record success/failure and safe error codes,
-HTTP status, Telegram error code, or transport code when available; they never
-log the bot token or provider error message. Ambiguous delivery failures are
-not automatically resent because Telegram does not support idempotency keys.
-Telegram delivery and Redis state updates
-cannot be atomic together, so a Redis failure after Telegram accepts a message
-can still leave delivery uncertain; exactly-once delivery is not guaranteed.
-The contact form's email and Telegram delivery remain independent and use the
-same worker.
+visitor alert per session. Telegram delivery runs in the server's background
+processor, so it does not delay the tracking response or page navigation.
+Explicitly retryable Telegram rate-limit errors are retried with exponential
+backoff (up to eight attempts). Worker logs record success/failure, safe error
+codes, HTTP status, Telegram error code, or transport code when available; they
+never log the bot token or provider error message. Ambiguous delivery failures
+are not automatically resent because Telegram does not support idempotency keys.
+Telegram delivery and Redis state updates cannot be atomic together, so a Redis
+failure after Telegram accepts a message can still leave delivery uncertain;
+exactly-once delivery is not guaranteed. The contact form's email and Telegram
+delivery remain independent and use the same worker.
 
 ### Client IP and trusted proxies
 
@@ -145,14 +144,17 @@ with a properly licensed MaxMind account.
 
 ### Render setup and known limits
 
-`render.yaml` defines a web service (build: install dependencies, verify
-GeoIP, build Vite; start: `npm start`; health check: `/healthz`) and a
-background worker for contact and visitor notification delivery. Configure `NODE_ENV`,
-`VISITOR_TRACKING_ENABLED`, `TRUST_PROXY_HOPS=1`,
-`CLIENT_IP_HEADER=express`, the Telegram bot token/chat ID, and both Upstash
-Redis credentials in the Render dashboard. Email delivery also requires
-`RESEND_API_KEY` and `RESEND_FROM_EMAIL`. `.env.example` contains variable
-names only; do not commit real credentials.
+`render.yaml` defines one web service (build: install dependencies, verify
+GeoIP, build Vite; start: `npm start`; health check: `/healthz`). The Express
+server starts one notification processor per Web Service instance and stops
+it gracefully on `SIGTERM`/`SIGINT`. Configure `NODE_ENV`,
+`VISITOR_TRACKING_ENABLED`, `TRUST_PROXY_HOPS=1`, and
+`CLIENT_IP_HEADER=express` as shown in the Blueprint. The service also needs
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `UPSTASH_REDIS_REST_URL`, and
+`UPSTASH_REDIS_REST_TOKEN`. Email delivery additionally requires
+`RESEND_API_KEY` and `RESEND_FROM_EMAIL`. `NODE_VERSION=24.0.0` and
+`CONTACT_TO_EMAIL` are already set in `render.yaml`. `.env.example` contains
+variable names only; do not commit real credentials.
 
 The supplied production diagnostic has `forwardedChainClasses=public,public,private`
 and `trustProxyHops=1`. For that exact chain, Express hop counts 1, 2, and 3

@@ -9,7 +9,6 @@
     "verify:geoip": "node server/verify-geoip.js",
     "preview": "vite preview",
     "start": "node server/index.js",
-    "worker": "node server/worker.js",
     "test": "node --test"
   },
   "dependencies": {

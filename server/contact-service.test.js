@@ -360,6 +360,47 @@ test("both notification channels are attempted concurrently and partial success 
   assert.equal(result.delivery.telegram.providerId, "42");
 });
 
+test("concurrent contact workers do not deliver the same record twice", async () => {
+  const redis = new MemoryRedis();
+  const record = makeRecord();
+  await redis.set(`portfolio:contact:record:${record.id}`, JSON.stringify(record));
+  let release;
+  const sendStarted = new Promise((resolve) => {
+    release = resolve;
+  });
+  let started;
+  const deliveryStarted = new Promise((resolve) => {
+    started = resolve;
+  });
+  let sends = 0;
+  const send = async () => {
+    sends += 1;
+    started();
+    await sendStarted;
+    return "provider-id";
+  };
+  const first = processContactDelivery(record.id, {
+    redis,
+    sendEmail: send,
+    sendTelegram: send,
+    logger: { error() {} },
+  });
+
+  await deliveryStarted;
+  await processContactDelivery(record.id, {
+    redis,
+    sendEmail: send,
+    sendTelegram: send,
+    logger: { error() {} },
+  });
+  assert.equal(sends, 2);
+
+  release();
+  const result = await first;
+  assert.equal(result.delivery.email.status, "SUCCESS");
+  assert.equal(result.delivery.telegram.status, "SUCCESS");
+});
+
 test("successful channels are not sent again when retrying a partial delivery", async () => {
   const redis = new MemoryRedis();
   const record = makeRecord({

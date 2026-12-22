@@ -16,6 +16,7 @@ import {
   parseClientIpHeader,
   parseTrustProxyHops,
 } from "./visitor-location.js";
+import { createNotificationWorker } from "./worker.js";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const env = process.env;
@@ -28,6 +29,14 @@ const redis =
     : null;
 const resend = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 const senders = createNotificationSenders({ env, resend });
+const notificationWorker = redis
+  ? createNotificationWorker({
+      redis,
+      sendEmail: senders.email,
+      sendTelegram: senders.telegram,
+      sendVisitorTelegram: senders.visitor,
+    })
+  : null;
 const app = express();
 const trustProxyHops = parseTrustProxyHops(
   env.TRUST_PROXY_HOPS,
@@ -112,6 +121,9 @@ if (!redis) {
 
 const port = Number(env.PORT) || 3000;
 const server = app.listen(port, "0.0.0.0", () => {
+  if (notificationWorker?.start()) {
+    console.info(JSON.stringify({ event: "notification_worker_started" }));
+  }
   console.log(`Portfolio server listening on ${port}`);
   console.info(
     JSON.stringify({
@@ -129,8 +141,24 @@ const server = app.listen(port, "0.0.0.0", () => {
   }
 });
 
+let shutdownPromise;
 function shutdown() {
-  server.close(() => process.exit(0));
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    const serverClosed = new Promise((resolve) => server.close(resolve));
+    await Promise.all([serverClosed, notificationWorker?.stop()]);
+  })()
+    .then(() => process.exit(0))
+    .catch(() => {
+      console.error(
+        JSON.stringify({
+          event: "server_shutdown_failed",
+          errorCode: "shutdown_error",
+        }),
+      );
+      process.exit(1);
+    });
+  return shutdownPromise;
 }
-process.on("SIGTERM", shutdown);
-process.on("SIGINT", shutdown);
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
