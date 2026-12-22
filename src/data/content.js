@@ -353,10 +353,12 @@ export const translations = {
     top: "Back to top",
     privacyTitle: "Visitor privacy",
     privacyNotice:
-      "Optional analytics starts only if you allow it. It records visited sections, device, browser, time and referrer domain, and estimates country/city from your IP on this server; this can be inaccurate. The lookup is local, with no external geolocation service. This app does not save your raw IP or include it in alerts; hosting providers may process connection data. No GPS is collected. A random session ID expires after 30 minutes of inactivity. A new-session alert goes to the site owner via Telegram. Server-side session records are kept for up to 30 days. If you submit the contact form while consent is active, approximate location may be included in its email and Telegram notifications. You can change this anytime in Privacy settings.",
-    privacyAccept: "Allow analytics",
-    privacyDecline: "Decline",
+      "Visitor analytics is on by default. It records visited sections, device, browser, time and referrer domain, and estimates country/city from your IP on this server; this can be inaccurate. The lookup is local, with no external geolocation service. This app does not save your raw IP or include it in alerts; hosting providers may process connection data. No GPS is collected. A random session ID expires after 30 minutes of inactivity. A new-session alert goes to the site owner via Telegram. Server-side session records are kept for up to 30 days. If you submit the contact form while analytics is on, approximate location may be included in its email and Telegram notifications. You can turn analytics off anytime in Privacy settings.",
+    privacyEnable: "Enable analytics",
+    privacyDisable: "Turn analytics off",
     privacySettings: "Privacy settings",
+    privacyOn: "Analytics on",
+    privacyOff: "Analytics off",
     rights: "All rights reserved.",
     metaTitle: "KHENG LORSAMNANG — Software Developer",
     metaDesc:
@@ -531,10 +533,12 @@ export const translations = {
     top: "ត្រឡប់ទៅលើ",
     privacyTitle: "ភាពឯកជនរបស់អ្នកទស្សនា",
     privacyNotice:
-      "ការវិភាគអ្នកទស្សនាជាជម្រើស ហើយចាប់ផ្តើមតែបន្ទាប់ពីអ្នកយល់ព្រម។ វាកត់ត្រាផ្នែកដែលបានមើល ប្រភេទឧបករណ៍ កម្មវិធីរុករក ពេលវេលា និងដែនរបស់ប្រភពចូល ហើយប៉ាន់ស្មានប្រទេស/ទីក្រុងពី IP លើម៉ាស៊ីនមេនេះ ដែលអាចមិនត្រឹមត្រូវ។ ការស្វែងរកទីតាំងធ្វើក្នុងម៉ាស៊ីនមេ ដោយមិនប្រើសេវាខាងក្រៅ។ កម្មវិធីនេះមិនរក្សាទុក IP ដើម ឬបញ្ចូល IP ក្នុងការជូនដំណឹងទេ ប៉ុន្តែអ្នកផ្តល់សេវាបង្ហោះអាចដំណើរការទិន្នន័យនៃការតភ្ជាប់។ មិនប្រមូលទីតាំង GPS ឡើយ។ លេខសម្គាល់ session ចៃដន្យផុតកំណត់ក្រោយអសកម្ម ៣០ នាទី។ ការជូនដំណឹង session ថ្មីនឹងផ្ញើទៅម្ចាស់វេបសាយតាម Telegram។ កំណត់ត្រា session នៅលើម៉ាស៊ីនមេរក្សាទុករហូតដល់ ៣០ ថ្ងៃ។ បើអ្នកផ្ញើសារទំនាក់ទំនង ខណៈការយល់ព្រមនៅសកម្ម ទីតាំងប្រហាក់ប្រហែលអាចបញ្ចូលក្នុងការជូនដំណឹងអ៊ីមែល និង Telegram។ អ្នកអាចប្តូរជម្រើសនេះបានគ្រប់ពេលនៅក្នុងការកំណត់ភាពឯកជន។",
-    privacyAccept: "យល់ព្រម",
-    privacyDecline: "បដិសេធ",
+      "ការវិភាគអ្នកទស្សនាបើកជាលំនាំដើម។ វាកត់ត្រាផ្នែកដែលបានមើល ប្រភេទឧបករណ៍ កម្មវិធីរុករក ពេលវេលា និងដែនរបស់ប្រភពចូល ហើយប៉ាន់ស្មានប្រទេស/ទីក្រុងពី IP លើម៉ាស៊ីនមេនេះ ដែលអាចមិនត្រឹមត្រូវ។ ការស្វែងរកទីតាំងធ្វើក្នុងម៉ាស៊ីនមេ ដោយមិនប្រើសេវាខាងក្រៅ។ កម្មវិធីនេះមិនរក្សាទុក IP ដើម ឬបញ្ចូល IP ក្នុងការជូនដំណឹងទេ ប៉ុន្តែអ្នកផ្តល់សេវាបង្ហោះអាចដំណើរការទិន្នន័យនៃការតភ្ជាប់។ មិនប្រមូលទីតាំង GPS ឡើយ។ លេខសម្គាល់ session ចៃដន្យផុតកំណត់ក្រោយអសកម្ម ៣០ នាទី។ ការជូនដំណឹង session ថ្មីនឹងផ្ញើទៅម្ចាស់វេបសាយតាម Telegram។ កំណត់ត្រា session នៅលើម៉ាស៊ីនមេរក្សាទុករហូតដល់ ៣០ ថ្ងៃ។ បើអ្នកផ្ញើសារទំនាក់ទំនង ខណៈ analytics បើក ទីតាំងប្រហាក់ប្រហែលអាចបញ្ចូលក្នុងការជូនដំណឹងអ៊ីមែល និង Telegram។ អ្នកអាចបិទ analytics បានគ្រប់ពេលនៅក្នុងការកំណត់ភាពឯកជន។",
+    privacyEnable: "បើក Analytics",
+    privacyDisable: "បិទ Analytics",
     privacySettings: "ការកំណត់ភាពឯកជន",
+    privacyOn: "Analytics កំពុងបើក",
+    privacyOff: "មិនបានបើក Analytics",
     rights: "រក្សាសិទ្ធិគ្រប់យ៉ាង។",
     metaTitle: "KHENG LORSAMNANG — អ្នកអភិវឌ្ឍន៍កម្មវិធី",
     metaDesc:

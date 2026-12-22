@@ -442,12 +442,12 @@ export function createContactRouter({
         });
       }
       const payload = validation.value;
-      const analyticsConsent = (req.get("cookie") || "")
+      const analyticsAllowed = !(req.get("cookie") || "")
         .split(";")
-        .some((cookie) => cookie.trim() === "kl-analytics-consent=accepted");
+        .some((cookie) => cookie.trim() === "kl-analytics-consent=declined");
       let visitorLocation = null;
       if (
-        analyticsConsent &&
+        analyticsAllowed &&
         env.NODE_ENV === "production" &&
         env.VISITOR_TRACKING_ENABLED !== "false"
       ) {

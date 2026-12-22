@@ -241,7 +241,7 @@ test("contact API rate-limits requests", async (t) => {
   assert.ok(limited.headers.get("retry-after"));
 });
 
-test("contact notifications include approximate location only after consent", async (t) => {
+test("contact notifications include location by default and honor opt-out", async (t) => {
   let locationLookups = 0;
   let deliveredRecord;
   const server = await createTestServer({
@@ -257,18 +257,18 @@ test("contact notifications include approximate location only after consent", as
   });
   t.after(server.close);
 
-  const consented = await post(server, {
-    headers: { Cookie: "kl-analytics-consent=accepted" },
-  });
-  assert.equal(consented.status, 200);
+  const defaultEnabled = await post(server);
+  assert.equal(defaultEnabled.status, 200);
   assert.deepEqual(deliveredRecord.visitorLocation, {
     country: "Cambodia",
     city: "Phnom Penh",
   });
   assert.equal(locationLookups, 1);
 
-  const noConsent = await post(server);
-  assert.equal(noConsent.status, 200);
+  const optedOut = await post(server, {
+    headers: { Cookie: "kl-analytics-consent=declined" },
+  });
+  assert.equal(optedOut.status, 200);
   assert.equal(locationLookups, 1);
 });
 

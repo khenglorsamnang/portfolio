@@ -72,18 +72,20 @@ async function createTestServer(options = {}) {
 }
 
 async function postVisit(server, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    "Cookie": "kl-analytics-consent=accepted",
+    "X-Forwarded-Host": "portfolio.example",
+    "Origin": "http://portfolio.example",
+    "X-Forwarded-For": "8.8.8.8",
+    "User-Agent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+    "Referer": "https://search.example/results?query=private",
+    ...options.headers,
+  };
+  if (options.withoutConsentCookie) delete headers.Cookie;
   return fetch(server.url, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Cookie": "kl-analytics-consent=accepted",
-      "X-Forwarded-Host": "portfolio.example",
-      "Origin": "http://portfolio.example",
-      "X-Forwarded-For": "8.8.8.8",
-      "User-Agent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
-      "Referer": "https://search.example/results?query=private",
-      ...options.headers,
-    },
+    headers,
     body: JSON.stringify(
       options.body || { sessionId: randomUUID(), page: "home" },
     ),
@@ -173,7 +175,7 @@ test("missing and failed geolocation do not prevent visitor notification", async
   }
 });
 
-test("only consented production sessions are tracked", async (t) => {
+test("tracks by default but respects opt-out, environment and localhost", async (t) => {
   let notifications = 0;
   const cases = [
     { env: { NODE_ENV: "development", VISITOR_TRACKING_ENABLED: "true" } },
@@ -201,6 +203,20 @@ test("only consented production sessions are tracked", async (t) => {
     assert.equal(response.status, 204);
   }
   assert.equal(notifications, 0);
+});
+
+test("tracks a production visit without requiring an analytics cookie", async (t) => {
+  let notifications = 0;
+  const server = await createTestServer({
+    async sendTelegram() {
+      notifications += 1;
+    },
+  });
+  t.after(server.close);
+
+  const response = await postVisit(server, { withoutConsentCookie: true });
+  assert.equal(response.status, 201);
+  assert.equal(notifications, 1);
 });
 
 test("classifies common mobile and tablet user agents", async (t) => {

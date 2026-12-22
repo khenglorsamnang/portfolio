@@ -25,14 +25,17 @@ const readLang = () => {
 };
 
 const readAnalyticsConsent = () => {
+  const disabledCookie = document.cookie
+    .split(";")
+    .some((cookie) => cookie.trim() === "kl-analytics-consent=declined");
+  if (disabledCookie) return false;
   try {
     const consent = localStorage.getItem("kl-analytics-consent");
-    if (consent === "accepted") return true;
     if (consent === "declined") return false;
   } catch {
-    /* analytics remains opt-in when storage is unavailable */
+    /* analytics defaults on when storage is unavailable */
   }
-  return null;
+  return true;
 };
 
 export default function App() {
@@ -41,9 +44,7 @@ export default function App() {
   const [analyticsConsent, setAnalyticsConsent] = useState(
     readAnalyticsConsent,
   );
-  const [privacyOpen, setPrivacyOpen] = useState(
-    () => readAnalyticsConsent() === null,
-  );
+  const [privacyOpen, setPrivacyOpen] = useState(false);
   const [loading, setLoading] = useState(
     () => !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
   );
@@ -66,14 +67,8 @@ export default function App() {
   useEffect(() => {
     const syncConsent = (event) => {
       if (event.key !== "kl-analytics-consent") return;
-      const consent =
-        event.newValue === "accepted"
-          ? true
-          : event.newValue === "declined"
-            ? false
-            : null;
-      setAnalyticsConsent(consent);
-      setPrivacyOpen(consent === null);
+      setAnalyticsConsent(readAnalyticsConsent());
+      setPrivacyOpen(false);
     };
     window.addEventListener("storage", syncConsent);
     return () => window.removeEventListener("storage", syncConsent);
@@ -155,6 +150,7 @@ export default function App() {
         <Contact
           t={t}
           goTo={goTo}
+          analyticsEnabled={analyticsConsent === true}
           onOpenPrivacySettings={() => setPrivacyOpen(true)}
         />
       </main>

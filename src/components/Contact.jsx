@@ -20,7 +20,12 @@ import {
   ease,
 } from "./ui";
 
-export default function Contact({ t, goTo, onOpenPrivacySettings }) {
+export default function Contact({
+  t,
+  goTo,
+  analyticsEnabled,
+  onOpenPrivacySettings,
+}) {
   const [note, setNote] = useState("");
   const [form, setForm] = useState({ name: "", email: "", message: "" });
   const [submitting, setSubmitting] = useState(false);
@@ -305,6 +310,9 @@ export default function Contact({ t, goTo, onOpenPrivacySettings }) {
         </div>
         <Spark className="text-rose" size={16} />
         <div className="flex items-center gap-5">
+          <span className="font-sans text-[10px] text-cream/40">
+            {analyticsEnabled ? t.privacyOn : t.privacyOff}
+          </span>
           <button
             onClick={onOpenPrivacySettings}
             className="font-sans text-[11px] text-cream/55 transition hover:text-emerald-300"

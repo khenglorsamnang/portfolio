@@ -138,28 +138,23 @@ export function PrivacyNotice({
         {t.privacyNotice}
       </p>
       <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-        {consent !== null && (
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full px-4 py-2 font-sans text-[12px] text-cream/70 transition hover:text-cream"
-          >
-            {t.close}
-          </button>
-        )}
         <button
           type="button"
-          onClick={() => onConsentChange(false)}
-          className="rounded-full border border-emerald-400/35 px-4 py-2 font-sans text-[12px] text-cream transition hover:border-emerald-300"
+          onClick={onClose}
+          className="rounded-full px-4 py-2 font-sans text-[12px] text-cream/70 transition hover:text-cream"
         >
-          {t.privacyDecline}
+          {t.close}
         </button>
         <button
           type="button"
-          onClick={() => onConsentChange(true)}
-          className="rounded-full bg-emerald-400 px-4 py-2 font-sans text-[12px] font-semibold text-ink transition hover:bg-emerald-300"
+          onClick={() => onConsentChange(!consent)}
+          className={`rounded-full px-4 py-2 font-sans text-[12px] font-semibold transition ${
+            consent
+              ? "border border-emerald-400/35 text-cream hover:border-emerald-300"
+              : "bg-emerald-400 text-ink hover:bg-emerald-300"
+          }`}
         >
-          {t.privacyAccept}
+          {consent ? t.privacyDisable : t.privacyEnable}
         </button>
       </div>
     </aside>

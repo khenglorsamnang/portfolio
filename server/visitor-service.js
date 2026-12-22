@@ -20,7 +20,7 @@ const PAGE_LABELS = {
 };
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const CONSENT_COOKIE = "kl-analytics-consent=accepted";
+const DISABLED_COOKIE = "kl-analytics-consent=declined";
 
 function hash(value) {
   return createHash("sha256").update(value || "unknown").digest("hex");
@@ -46,10 +46,10 @@ function isLocalRequest(req) {
   );
 }
 
-function hasAnalyticsConsent(req) {
-  return (req.get("cookie") || "")
+function analyticsAllowed(req) {
+  return !(req.get("cookie") || "")
     .split(";")
-    .some((cookie) => cookie.trim() === CONSENT_COOKIE);
+    .some((cookie) => cookie.trim() === DISABLED_COOKIE);
 }
 
 export function validateVisitPayload(body) {
@@ -141,7 +141,7 @@ export function createVisitorRouter({
       env.VISITOR_TRACKING_ENABLED === "false" ||
       env.NODE_ENV !== "production" ||
       isLocalRequest(req) ||
-      !hasAnalyticsConsent(req)
+      !analyticsAllowed(req)
     ) {
       return res.status(204).end();
     }

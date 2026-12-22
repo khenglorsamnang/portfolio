@@ -68,12 +68,13 @@ configured and a real submission is successfully delivered.
 
 ## Visitor analytics and privacy
 
-The optional analytics notice is opt-in. Nothing is tracked until a visitor
-allows analytics, and the footer's **Privacy settings** control can change that
-choice later. `VISITOR_TRACKING_ENABLED=false` disables the feature globally.
-Development and localhost requests are excluded even when enabled.
+Visitor analytics is on by default, without a consent popup. The footer shows
+the current status, and **Privacy settings** lets visitors turn analytics off
+or enable it again. The preference is stored in the browser;
+`VISITOR_TRACKING_ENABLED=false` disables the feature globally. Development
+and localhost requests are excluded even when enabled.
 
-After consent, the client sends only a random session ID and an allowlisted
+When enabled, the client sends only a random session ID and an allowlisted
 section name to `POST /api/track-visit`. The server records unique section
 views in Upstash for up to 30 days and sends one Telegram alert per session;
 navigation and refreshes do not produce more alerts. Session IDs expire after
@@ -91,9 +92,9 @@ MaxMind GeoLite account as part of deployment maintenance. The application
 does not transmit visitor IPs to MaxMind or another lookup service. This
 product includes GeoLite data created by MaxMind, available from maxmind.com.
 
-The contact API remains available when analytics is declined or unavailable.
+The contact API remains available when analytics is disabled or unavailable.
 Approximate location is added to contact email and Telegram notifications only
-when the visitor has consented and the local lookup returns a result. Local
+when analytics is enabled and the local lookup returns a result. Local
 automated tests use stubbed providers; no live Telegram delivery is claimed
 until real credentials and a production notification have been verified.
 
