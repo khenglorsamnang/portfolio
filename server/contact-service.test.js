@@ -190,19 +190,62 @@ test("visitor Telegram sender includes approximate metadata but no IP", async ()
     }),
     "43",
   );
-  assert.match(message, /NEW PORTFOLIO VISITOR/);
-  assert.match(message, /Country: Cambodia/);
-  assert.match(message, /Country Code: KH/);
-  assert.match(message, /City: Phnom Penh/);
-  assert.match(message, /Region: 12/);
-  assert.match(message, /Location: Phnom Penh, Cambodia/);
+  assert.match(message, /New portfolio visitor/);
+  assert.match(message, /Approximate location: Phnom Penh, Cambodia/);
   assert.match(message, /Page: Projects/);
   assert.match(message, /Device: Desktop/);
   assert.match(message, /Browser: Chrome/);
+  assert.match(message, /Time: 2026-12-22T00:00:00\.000Z/);
   assert.match(message, /Referrer: search\.example/);
-  assert.match(message, /socketIpClass=private/);
-  assert.match(message, /geoLookupStatus=success/);
+  assert.doesNotMatch(message, /Geo diagnostics|forwardedHops|socketIpClass/);
   assert.equal(message.includes("8.8.8.8"), false);
+});
+
+test("visitor Telegram alert keeps missing-location details concise and preserves country", async () => {
+  let message;
+  const senders = createNotificationSenders({
+    env: { TELEGRAM_BOT_TOKEN: "test-token", TELEGRAM_CHAT_ID: "123" },
+    fetchImpl: async (_url, options) => {
+      message = JSON.parse(options.body).text;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, result: { message_id: 44 } };
+        },
+      };
+    },
+  });
+
+  await senders.visitor({
+    location: null,
+    page: "Home",
+    device: "Mobile",
+    browser: "Safari",
+    visitedAt: "2026-12-22T13:01:20.112Z",
+    referrerDomain: "facebook.com",
+    diagnostics: {
+      geoLookupStatus: "private_ip",
+      forwardedChainClasses: ["public", "public", "private"],
+      trustProxyHops: 1,
+    },
+  });
+  assert.match(message, /Approximate location: Unavailable/);
+  assert.match(message, /Selected IP was not public; GeoIP was skipped/);
+  assert.match(message, /Referrer: facebook\.com/);
+  assert.doesNotMatch(message, /forwardedClasses|forwardedHops|trustProxyHops/);
+
+  await senders.visitor({
+    location: { country: "United States", city: null },
+    page: "About",
+    device: "Desktop",
+    browser: "Chrome",
+    visitedAt: "2026-12-22T13:01:20.112Z",
+    referrerDomain: "Unavailable",
+    diagnostics: { geoLookupStatus: "city_not_found" },
+  });
+  assert.match(message, /Approximate location: United States/);
+  assert.doesNotMatch(message, /Unavailable/);
 });
 
 test("Telegram configuration errors identify the missing setting without exposing values", async () => {

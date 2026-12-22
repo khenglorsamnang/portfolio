@@ -261,21 +261,31 @@ export function createNotificationSenders({
         .filter(Boolean)
         .join(", ");
       const diagnostics = visitor.diagnostics || {};
+      const locationStatusLabels = {
+        private_ip: "Selected IP was not public; GeoIP was skipped",
+        missing_ip: "Visitor IP was unavailable",
+        invalid_ip: "Visitor IP was invalid",
+        database_unavailable: "GeoIP database was unavailable",
+        not_found: "No location was found",
+      };
+      const locationStatus = Object.hasOwn(
+        locationStatusLabels,
+        diagnostics.geoLookupStatus,
+      )
+        ? locationStatusLabels[diagnostics.geoLookupStatus]
+        : null;
       const text = [
-        "NEW PORTFOLIO VISITOR",
+        "👀 New portfolio visitor",
         "",
-        `Country: ${visitor.location?.country || "Unavailable"}`,
-        `Country Code: ${visitor.location?.countryCode || "Unavailable"}`,
-        `City: ${visitor.location?.city || "Unavailable"}`,
-        `Region: ${visitor.location?.region || "Unavailable"}`,
-        `Location: ${place || "Unavailable"} (approximate IP-based location)`,
-        `Page: ${visitor.page}`,
-        `Device: ${visitor.device}`,
-        `Browser: ${visitor.browser}`,
-        `Time: ${visitor.visitedAt}`,
-        `Referrer: ${visitor.referrerDomain}`,
-        "",
-        `Geo diagnostics: database=${diagnostics.geoDatabaseAvailable ? "available" : "unavailable"}, reader=${diagnostics.geoReaderInitialized ? "initialized" : "not_initialized"}, clientIpSource=${diagnostics.clientIpSource || "unknown"}, clientIpClass=${diagnostics.clientIpClass || "unknown"}, socketIpClass=${diagnostics.socketIpClass || "unknown"}, forwardedHops=${diagnostics.forwardedChainLength ?? 0}, forwardedClasses=${diagnostics.forwardedChainClasses?.join(",") || "none"}, forwardedChainValid=${diagnostics.forwardedChainValid ?? "unknown"}, trustProxyHops=${diagnostics.trustProxyHops ?? "unknown"}, geoLookupStatus=${diagnostics.geoLookupStatus || "unknown"}`,
+        `📍 Approximate location: ${place || "Unavailable"}`,
+        ...(!place && locationStatus ? [`ℹ️ ${locationStatus}`] : []),
+        `📄 Page: ${visitor.page || "Unavailable"}`,
+        `📱 Device: ${visitor.device || "Unavailable"}`,
+        `🌐 Browser: ${visitor.browser || "Unavailable"}`,
+        `🕒 Time: ${visitor.visitedAt || "Unavailable"}`,
+        ...(visitor.referrerDomain && visitor.referrerDomain !== "Unavailable"
+          ? [`🔗 Referrer: ${visitor.referrerDomain}`]
+          : []),
       ].join("\n");
       return sendTelegramText(text);
     },
